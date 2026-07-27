@@ -39,7 +39,19 @@ The binary lands at `./target/release/codec`.
 
 ## Configuration
 
-All configuration is by environment variable.
+All configuration is by environment variable. [`example.env`](example.env) is a documented
+template — copy it and fill in your values:
+
+```bash
+cp example.env .env
+$EDITOR .env
+set -a; source .env; set +a
+./target/release/codec
+```
+
+The bot does not read `.env` itself (there is no dotenv loader in the binary), so it must be
+sourced into the environment as above, or the variables set some other way. `.env` and any other
+`*.env` are gitignored; only the template is tracked.
 
 | Variable | Required | Purpose |
 |---|---|---|
@@ -298,6 +310,7 @@ These are known, accepted properties of the design, not oversights:
 src/main.rs      # The entire application
 build.rs         # Stamps commit hash and build timestamp into the binary
 build.sh         # Convenience release build with setup reminders
+example.env      # Documented configuration template
 Cargo.toml       # Dependencies and project configuration
 ```
 

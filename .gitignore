@@ -1,6 +1,9 @@
 # Build artifacts
 /target
 
-# Credentials — the bot reads these from the keyring or the environment, never from the repo
+# Credentials — the bot reads these from the keyring or the environment, never from the repo.
+# Ignore every env file, then re-admit the committed template.
 .env
+*.env
+!example.env
 *.enc
