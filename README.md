@@ -1,5 +1,7 @@
 # codec — Telegram bot for remote system control
 
+[![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
+
 A Telegram bot, written in Rust, that gives **one** Telegram account remote shell access to the
 machine it runs on: run commands, move files in and out, and drive Claude Code, all from a chat.
 
@@ -14,7 +16,7 @@ machine it runs on: run commands, move files in and out, and drive Claude Code, 
   timeouts and a persistent working directory (`/cd`)
 - **Claude Code integration** — send a prompt with `/agent`
 - **File transfer** — upload by sending a file to the chat, download with `/download`
-- **TCP bridge** — a local listener on `127.0.0.1:8888` that forwards anything written to it
+- **TCP bridge** — a listener, `127.0.0.1:8888` by default, that forwards anything written to it
   into your Telegram chat
 - **Single-user access control** — every update kind is gated; strangers get silence, and their
   contact is logged and flagged to you
@@ -151,7 +153,7 @@ CODEC_TARGET_USER_ID=123456789 RUST_LOG=info TELEGRAM_BOT_TOKEN="your_token" ./t
 | `/agent <request>` | Send a prompt to Claude Code |
 | `/agentkey <api_key>` | Set the Claude API key — your message is deleted immediately |
 | `/download <path>` | Send a file from the filesystem (max 50MB) |
-| `/start` | Start the TCP bridge on `127.0.0.1:8888` |
+| `/start` | Start the TCP bridge (`127.0.0.1:8888` by default) |
 | `/selfdestruction CONFIRM` | Delete this binary and reboot the machine |
 | `/exit` | Stop the bot |
 
@@ -252,6 +254,19 @@ is an error, not a silent misparse. Port `0` asks the OS for a free port; the st
 for example `a1b2c3d4e5f6_2026-07-27_14:32:05`. The same string is logged at startup, so
 `RUST_LOG=info` tells you which build is running without messaging the bot.
 
+`/version` also reports the resolved runtime configuration, because the startup log is not
+readable from a phone:
+
+```
+a1b2c3d4e5f6_2026-07-27_14:32:05
+
+crate:   codec 0.1.0
+commit:  a1b2c3d4e5f6
+built:   2026-07-27 14:32:05 UTC
+uploads: /home/you/.local/share/codec/uploads
+tcp:     127.0.0.1:8888
+```
+
 - **Commit hash** — abbreviated to 12 characters. A `-dirty` suffix is appended when the working
   tree had uncommitted changes at build time: a binary built from a dirty tree is not the commit
   it names, and that is precisely when you need to know. Outside a git repository (a source
@@ -326,12 +341,18 @@ These are known, accepted properties of the design, not oversights:
 ### Project structure
 
 ```
-src/main.rs      # The entire application
+src/main.rs      # The entire application, tests included
 build.rs         # Stamps commit hash and build timestamp into the binary
 build.sh         # Convenience release build with setup reminders
 example.env      # Documented configuration template
+CLAUDE.md        # Architecture notes and invariants for Claude Code sessions
 Cargo.toml       # Dependencies and project configuration
+LICENSE          # GPL-3.0
 ```
+
+`CLAUDE.md` is worth reading before making changes regardless of whether you use Claude Code —
+it records the access-control invariants that are easy to break silently, and which apparent
+rough edges are deliberate.
 
 ### Dependencies
 
@@ -357,10 +378,23 @@ cargo test               # unit tests
 cargo clippy --all-targets
 ```
 
-The test suite covers MarkdownV2 escaping, the API-key encryption roundtrip, multiline command
-joining, authorized-user id parsing, the unauthorized-contact flag tracker (once-per-user, rate
-limit, bounded memory), upload directory resolution, the `/selfdestruction` confirmation guard,
-and the version string format.
+Tests are inline in `src/main.rs` (`#[cfg(test)] mod tests`), 25 of them, covering:
+
+- **Config parsing** — authorized user id (required, rejects `0` and garbage), TCP bind address
+  (defaults, each part independently, IPv6 without brackets, errors that name the offending
+  variable), upload directory and its override
+- **Access control** — that no accepted config can collide with the no-sender sentinel, and that
+  loopback detection classifies the addresses driving the exposure warning
+- **Notification limits** — the flag tracker's once-per-user rule, per-window rate limit,
+  suppressed-count reporting, and bounded memory
+- **Output safety** — both MarkdownV2 escaping variants, and control-character flattening plus
+  truncation in log previews
+- **Miscellaneous** — API-key encryption roundtrip, multiline command joining, the
+  `/selfdestruction` confirmation guard (checked against teloxide's real command parser), and the
+  version string format
+
+Logic that needs testing is deliberately split into pure functions, so the suite needs no
+network, no clock, and no process environment.
 
 ## Troubleshooting
 
@@ -377,6 +411,9 @@ Enable detailed logging with `RUST_LOG=debug`.
 
 ## License
 
-No license has been chosen yet, which means all rights are reserved by default and others have
-no permission to use, copy, or modify this code. Add a `LICENSE` file if you intend it to be
-usable by anyone else.
+[GNU General Public License v3.0](LICENSE). You may use, modify, and redistribute this code,
+including commercially, provided derivative works are distributed under the same license and
+with source available.
+
+The GPLv3 boilerplate in `LICENSE` recommends adding a short notice at the top of each source
+file naming the program and its copyright holder; `src/main.rs` does not currently carry one.
