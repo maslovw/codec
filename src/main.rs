@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::env;
 use std::os::unix::fs::PermissionsExt;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -36,7 +37,10 @@ use tokio::{
 const TARGET_USER_ID_VAR: &str = "CODEC_TARGET_USER_ID";
 /// Optional override for where uploaded files are written.
 const UPLOAD_DIR_VAR: &str = "CODEC_UPLOAD_DIR";
-const TCP_LOCAL_PORT: u16 = 8888;
+/// Optional overrides for the TCP bridge bind address.
+const TCP_ADDR_VAR: &str = "CODEC_TCP_ADDR";
+const TCP_PORT_VAR: &str = "CODEC_TCP_PORT";
+const DEFAULT_TCP_PORT: u16 = 8888;
 const MESSAGE_BUFFER_SIZE: usize = 1024;
 const DEFAULT_SHELL_TIMEOUT: u64 = 180;
 const MAX_FILE_SIZE_DOWNLOAD: u64 = 50 * 1024 * 1024; // 50MB (sendDocument bot limit)
@@ -140,6 +144,78 @@ fn target_user_id() -> UserId {
     *TARGET_USER_ID
         .get()
         .expect("target user id must be initialized in main before any handler runs")
+}
+
+/// Address the TCP bridge binds to, resolved once by [`init_tcp_bind`] during startup.
+static TCP_BIND_ADDR: OnceLock<SocketAddr> = OnceLock::new();
+
+/// Parse the TCP bridge bind address from its two environment variables.
+///
+/// Address and port are parsed separately and combined with [`SocketAddr::new`], rather than
+/// parsed from one `host:port` string — that way IPv6 needs no bracket handling (`::1` is
+/// written plainly) and each variable gets its own error message.
+///
+/// Defaults to `127.0.0.1:8888`. Returns a ready-to-print error message on failure; split out
+/// from [`init_tcp_bind`] so it is testable without the process environment.
+fn parse_tcp_bind(addr_raw: Option<&str>, port_raw: Option<&str>) -> Result<SocketAddr, String> {
+    let ip: IpAddr = match addr_raw {
+        Some(raw) => raw.trim().parse().map_err(|e| {
+            format!(
+                "{}={:?} is not a valid IP address ({}). Give a bare address such as 127.0.0.1, \
+                 0.0.0.0, ::1, or :: — no port, no brackets, no hostname.",
+                TCP_ADDR_VAR, raw, e
+            )
+        })?,
+        None => IpAddr::V4(Ipv4Addr::LOCALHOST),
+    };
+
+    let port: u16 = match port_raw {
+        Some(raw) => raw.trim().parse().map_err(|e| {
+            format!(
+                "{}={:?} is not a valid port ({}). Give a number in 0-65535, where 0 asks the OS \
+                 to pick a free port.",
+                TCP_PORT_VAR, raw, e
+            )
+        })?,
+        None => DEFAULT_TCP_PORT,
+    };
+
+    Ok(SocketAddr::new(ip, port))
+}
+
+/// Resolve the TCP bridge bind address and cache it. Must be called once, early in `main`.
+fn init_tcp_bind() -> Result<SocketAddr> {
+    let addr_raw = env::var(TCP_ADDR_VAR).ok();
+    let port_raw = env::var(TCP_PORT_VAR).ok();
+
+    let addr = parse_tcp_bind(addr_raw.as_deref(), port_raw.as_deref())
+        .map_err(|e| anyhow::anyhow!("{}", e))?;
+
+    // Binding off-loopback is allowed — a container bridge or VPN interface is a legitimate
+    // target — but the listener has no authentication whatsoever, so the blast radius changes
+    // from "any local process" to "anyone who can route to this address". Say so loudly rather
+    // than letting a one-word config change quietly widen it.
+    if !addr.ip().is_loopback() {
+        warn!(
+            "TCP bridge is bound to {}, which is NOT loopback. This listener is UNAUTHENTICATED: \
+             anyone able to reach that address can post arbitrary messages into your Telegram \
+             chat as this bot. Firewall it, or set {}=127.0.0.1.",
+            addr, TCP_ADDR_VAR
+        );
+    }
+
+    let _ = TCP_BIND_ADDR.set(addr);
+    Ok(addr)
+}
+
+/// The TCP bridge bind address.
+///
+/// Panics only if called before [`init_tcp_bind`], which would be a wiring bug rather than a
+/// runtime condition — `main` initializes it before anything binds.
+fn tcp_bind() -> SocketAddr {
+    *TCP_BIND_ADDR
+        .get()
+        .expect("tcp bind address must be initialized in main before the bridge starts")
 }
 
 /// Directory uploaded files are written to.
@@ -830,16 +906,17 @@ async fn execute_command_async(
 /// Bind the TCP listener synchronously so the caller learns whether the port is available
 /// *before* marking the server as started or replying to the user.
 async fn bind_tcp_server() -> Result<TcpListener> {
-    let addr = format!("127.0.0.1:{}", TCP_LOCAL_PORT);
-    TcpListener::bind(&addr).await.map_err(Into::into)
+    TcpListener::bind(tcp_bind()).await.map_err(Into::into)
 }
 
 /// Run the accept loop for an already-bound listener. Never returns while accepting.
 async fn run_tcp_server(listener: TcpListener, bot: Bot) {
+    // Prefer the address actually bound: with port 0 the OS picks one, and only `local_addr`
+    // knows which.
     let addr = listener
         .local_addr()
         .map(|a| a.to_string())
-        .unwrap_or_else(|_| format!("127.0.0.1:{}", TCP_LOCAL_PORT));
+        .unwrap_or_else(|_| tcp_bind().to_string());
     info!("TCP server started on {}", addr);
 
     // Send startup message
@@ -969,7 +1046,9 @@ async fn command_handler(
     match cmd {
         Command::Help => {
             let help_text = r#"
-/start - start tcp server on localhost:8888; will echo everything client sends
+/start - start the tcp bridge; forwards everything a client sends into this chat.
+         Bind address defaults to 127.0.0.1:8888 (CODEC_TCP_ADDR / CODEC_TCP_PORT);
+         /version shows the address in use.
 /cmd <command> - execute shell command synchronously (blocks bot). Supports multiline commands.
 /cd <path> - change current working directory for shell commands
 /shell <command> - execute shell command asynchronously (non-blocking). Supports multiline commands.
@@ -1000,16 +1079,17 @@ Claude AI Integration:
         Command::Version => {
             // Sent as a code block so the version string can be copied verbatim; its
             // separators (`-`, `.`, `:`) are all MarkdownV2 specials outside one.
-            // Also reports the resolved upload directory: it is configurable, and reading the
+            // Also reports the resolved runtime config: it is all configurable, and reading the
             // startup log is not an option when the bot is being used from a phone.
             let body = format!(
-                "{}\n\ncrate:   codec {}\ncommit:  {}\nbuilt:   {} {} UTC\nuploads: {}",
+                "{}\n\ncrate:   codec {}\ncommit:  {}\nbuilt:   {} {} UTC\nuploads: {}\ntcp:     {}",
                 VERSION,
                 env!("CARGO_PKG_VERSION"),
                 env!("CODEC_GIT_HASH"),
                 env!("CODEC_BUILD_DATE"),
                 env!("CODEC_BUILD_TIME"),
                 upload_dir().display(),
+                tcp_bind(),
             );
             send_output(&bot, msg.chat.id, Some("🏷️ Version"), &body).await?;
         }
@@ -1341,8 +1421,8 @@ Claude AI Integration:
                     bot.send_message(
                         msg.chat.id,
                         escape_markdownv2(&format!(
-                            "TCP server already running on :{}.",
-                            TCP_LOCAL_PORT
+                            "TCP server already running on {}.",
+                            tcp_bind()
                         )),
                     )
                     .await?;
@@ -1574,6 +1654,10 @@ async fn main() -> Result<()> {
     // running at all.
     let target = init_target_user_id()?;
     info!("Authorized target user id: {}", target);
+
+    // Resolved before anything binds; also emits the off-loopback warning.
+    let tcp_addr = init_tcp_bind()?;
+    info!("TCP bridge bind address: {}", tcp_addr);
     info!("Upload directory: {}", upload_dir().display());
 
     // Get bot token from environment variable or keyring
@@ -1726,6 +1810,76 @@ mod tests {
         // configuration may ever equal it.
         for raw in ["0", " 0 ", "00", "+0"] {
             assert_ne!(parse_target_user_id(Some(raw)).ok(), Some(NO_SENDER), "raw = {:?}", raw);
+        }
+    }
+
+    #[test]
+    fn test_parse_tcp_bind_defaults_to_loopback_8888() {
+        let addr = parse_tcp_bind(None, None).expect("defaults must parse");
+        assert_eq!(addr, SocketAddr::from(([127, 0, 0, 1], 8888)));
+        assert!(addr.ip().is_loopback(), "default must not be reachable off-host");
+    }
+
+    #[test]
+    fn test_parse_tcp_bind_accepts_each_part_independently() {
+        assert_eq!(
+            parse_tcp_bind(Some("0.0.0.0"), None),
+            Ok(SocketAddr::from(([0, 0, 0, 0], 8888)))
+        );
+        assert_eq!(
+            parse_tcp_bind(None, Some("9000")),
+            Ok(SocketAddr::from(([127, 0, 0, 1], 9000)))
+        );
+        assert_eq!(
+            parse_tcp_bind(Some(" 10.0.0.5 "), Some(" 1234 ")),
+            Ok(SocketAddr::from(([10, 0, 0, 5], 1234)))
+        );
+    }
+
+    #[test]
+    fn test_parse_tcp_bind_handles_ipv6_without_brackets() {
+        // Parsing address and port separately is what makes this work: no bracket syntax, and
+        // the `:` in an IPv6 address can never be mistaken for a port separator.
+        let addr = parse_tcp_bind(Some("::1"), Some("8888")).expect("ipv6 loopback must parse");
+        assert!(addr.is_ipv6());
+        assert!(addr.ip().is_loopback());
+        assert_eq!(addr.port(), 8888);
+
+        assert!(parse_tcp_bind(Some("::"), None).is_ok(), "unspecified v6 must parse");
+    }
+
+    #[test]
+    fn test_parse_tcp_bind_rejects_bad_input() {
+        // A host:port pair in the address variable is the most likely mistake; it must be a
+        // clear error rather than a silent fallback to the default.
+        assert!(parse_tcp_bind(Some("127.0.0.1:8888"), None).is_err());
+        assert!(parse_tcp_bind(Some("localhost"), None).is_err(), "hostnames are not resolved");
+        assert!(parse_tcp_bind(Some("[::1]"), None).is_err(), "brackets are not accepted");
+        assert!(parse_tcp_bind(Some("999.1.1.1"), None).is_err());
+        assert!(parse_tcp_bind(None, Some("70000")).is_err(), "port must fit in u16");
+        assert!(parse_tcp_bind(None, Some("-1")).is_err());
+        assert!(parse_tcp_bind(None, Some("http")).is_err());
+    }
+
+    #[test]
+    fn test_parse_tcp_bind_error_names_the_offending_variable() {
+        let addr_err = parse_tcp_bind(Some("nope"), None).unwrap_err();
+        assert!(addr_err.contains(TCP_ADDR_VAR), "should name the addr var: {}", addr_err);
+        let port_err = parse_tcp_bind(None, Some("nope")).unwrap_err();
+        assert!(port_err.contains(TCP_PORT_VAR), "should name the port var: {}", port_err);
+    }
+
+    #[test]
+    fn test_loopback_detection_drives_the_exposure_warning() {
+        // The startup warning keys off `is_loopback`; confirm it classifies the addresses an
+        // operator is most likely to set.
+        for quiet in ["127.0.0.1", "127.0.0.5", "::1"] {
+            let addr = parse_tcp_bind(Some(quiet), None).unwrap();
+            assert!(addr.ip().is_loopback(), "{} should be loopback", quiet);
+        }
+        for loud in ["0.0.0.0", "10.0.0.5", "192.168.1.10", "::"] {
+            let addr = parse_tcp_bind(Some(loud), None).unwrap();
+            assert!(!addr.ip().is_loopback(), "{} should trigger the warning", loud);
         }
     }
 

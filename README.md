@@ -58,7 +58,12 @@ sourced into the environment as above, or the variables set some other way. `.en
 | `CODEC_TARGET_USER_ID` | **yes** | Numeric Telegram user id of the single authorized user. The bot refuses to start without it. |
 | `TELEGRAM_BOT_TOKEN` | yes, unless in keyring | Bot token from @BotFather. Falls back to keyring service `telegram`, key `$(hostname)`. |
 | `CODEC_UPLOAD_DIR` | no | Where uploaded files are written. Defaults to the platform local data directory. |
+| `CODEC_TCP_ADDR` | no | IP the TCP bridge binds to. Default `127.0.0.1`. |
+| `CODEC_TCP_PORT` | no | Port the TCP bridge binds to. Default `8888`. |
 | `RUST_LOG` | no | Log level. Use `info` to see access denials and startup detail. |
+
+Invalid values for any of these abort startup with a message naming the offending variable,
+rather than falling back to a default.
 
 ### Authorized user
 
@@ -209,9 +214,9 @@ the better option where available.
 
 ## TCP bridge
 
-A listener on `127.0.0.1:8888` forwards whatever is written to it into your Telegram chat —
-useful for piping notifications from other local processes. It starts automatically, and `/start`
-restarts it if the port was busy at boot.
+A listener forwards whatever is written to it into your Telegram chat — useful for piping
+notifications from other local processes. It starts automatically, and `/start` restarts it if
+the address was unavailable at boot.
 
 ```bash
 echo "build finished" | nc 127.0.0.1 8888
@@ -219,9 +224,22 @@ echo "build finished" | nc 127.0.0.1 8888
 
 Prefix a message with `\md` to have it parsed as MarkdownV2; otherwise it is sent as HTML.
 
-> **The bridge is unauthenticated.** Any process, and any user, on the machine can write to it
-> and cause a message to appear in your chat as though it came from your bot. It is send-only —
-> it cannot execute anything — but do not treat messages arriving through it as trustworthy.
+**Bind address.** Defaults to `127.0.0.1:8888`, configurable with `CODEC_TCP_ADDR` and
+`CODEC_TCP_PORT`. The two are separate variables and parsed independently, so IPv6 needs no
+bracket syntax — `CODEC_TCP_ADDR=::1` is written plainly. A `host:port` pair in `CODEC_TCP_ADDR`
+is an error, not a silent misparse. Port `0` asks the OS for a free port; the startup log and
+`/version` then report the one it actually got.
+
+> **The bridge is unauthenticated.** Any process, and any user, that can reach the bind address
+> can write to it and cause a message to appear in your chat as though it came from your bot. It
+> is send-only — it cannot execute anything — but do not treat messages arriving through it as
+> trustworthy.
+>
+> On loopback that means any local process. **Binding anywhere else widens this to anyone who
+> can route to that address**, so `CODEC_TCP_ADDR=0.0.0.0` on a networked host exposes your
+> Telegram chat to the network. This is permitted — a container bridge or VPN interface is a
+> legitimate target — but the bot logs a prominent warning at startup whenever the bind address
+> is not loopback. Firewall it.
 
 ## Version
 
@@ -292,8 +310,9 @@ These are known, accepted properties of the design, not oversights:
 - **Access is by user id, not by chat.** If the bot is in a group where the authorized user is
   present and you issue a command there, the output is delivered *to that group*. Only run
   commands in chats where you are comfortable with the output being visible.
-- **The TCP bridge is unauthenticated** — see above. Any local process can send messages as your
-  bot.
+- **The TCP bridge is unauthenticated** — see above. Any process that can reach the bind address
+  can send messages as your bot. It defaults to loopback; moving it off-loopback is allowed and
+  warned about, never blocked.
 - **`/agent` runs Claude Code with `--dangerously-skip-permissions`** — see above. It is as
   powerful as `/shell`.
 - **Full shell access is the point.** There is no command allowlist, sandbox, or audit trail of
@@ -350,7 +369,7 @@ and the version string format.
 | `CODEC_TARGET_USER_ID is not set` at startup | The variable is mandatory. See [Authorized user](#authorized-user). |
 | `Failed to get Telegram bot token from keyring` | Set `TELEGRAM_BOT_TOKEN`, or store the token in the keyring and unlock it. |
 | Bot ignores you entirely | Your user id doesn't match `CODEC_TARGET_USER_ID`. Run with `RUST_LOG=info` and check the `DENIED` line for the id it actually saw. |
-| TCP bridge doesn't start | Port 8888 is in use. Free it and run `/start`. |
+| TCP bridge doesn't start | The bind address is in use. Free it, set `CODEC_TCP_PORT` to something else, and run `/start`. |
 | `/agent` fails | Check that `npx` is on `PATH` and the API key is set. |
 | `/version` shows `nogit` | Built outside a git repository. Normal for a source tarball. |
 

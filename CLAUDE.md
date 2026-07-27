@@ -68,7 +68,10 @@ the right account. Anything that answers a non-owner defeats the design.
   authorize every senderless update (channel posts above all).
 - `target_user_id()` reads a `OnceLock` and **panics if uninitialized**. `main` calls
   `init_target_user_id()` before the dispatcher starts. Any new startup code that needs the id
-  must run after that call.
+  must run after that call. `tcp_bind()` / `init_tcp_bind()` follow the same pattern — this is
+  the established shape for validated-at-startup config: a pure `parse_*` returning
+  `Result<_, String>`, an `init_*` that caches into a `OnceLock` and aborts `main` on error, and
+  a bare accessor that panics if called too early.
 - There is deliberately no compiled-in default user id: configuration is mandatory and a bad
   value aborts startup. Do not reintroduce a fallback.
 
@@ -115,8 +118,10 @@ These are documented decisions, not oversights. Changing them needs an explicit 
 
 - **Access is by user id, not chat id.** Commands issued in a group where the owner is present
   execute, and output goes to that group.
-- **The TCP bridge on `127.0.0.1:8888` is unauthenticated.** Any local process can post messages
-  as the bot. It is send-only.
+- **The TCP bridge is unauthenticated.** It is send-only, and defaults to `127.0.0.1:8888`.
+  `CODEC_TCP_ADDR`/`CODEC_TCP_PORT` may move it off loopback, which widens exposure from local
+  processes to the network; that is permitted deliberately and warned about at startup, not
+  blocked. Do not add authentication or refuse non-loopback binds without being asked.
 - **`/agent` passes `--dangerously-skip-permissions`** to Claude Code, making it as powerful as
   `/shell`.
 
