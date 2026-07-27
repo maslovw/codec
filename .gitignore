@@ -1,0 +1,6 @@
+# Build artifacts
+/target
+
+# Credentials — the bot reads these from the keyring or the environment, never from the repo
+.env
+*.enc

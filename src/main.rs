@@ -1,0 +1,1897 @@
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::env;
+use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
+use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
+
+use aes_gcm::{
+    aead::{Aead, KeyInit},
+    Aes256Gcm, Nonce,
+};
+use anyhow::{Context, Result};
+use base64::{engine::general_purpose, Engine as _};
+use futures::StreamExt;
+use keyring::Entry;
+use log::{error, info, warn};
+use rand::RngCore;
+use teloxide::{
+    net::Download,
+    prelude::*,
+    types::{InputFile, KeyboardButton, KeyboardMarkup, ParseMode, ReplyMarkup, UpdateKind},
+    utils::command::BotCommands,
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+    process::Command as TokioCommand,
+    sync::Mutex,
+    time::timeout,
+};
+
+/// Environment variable naming the single authorized Telegram user. Required — there is no
+/// compiled-in default, so no build of this bot is bound to a particular person's account.
+const TARGET_USER_ID_VAR: &str = "CODEC_TARGET_USER_ID";
+/// Optional override for where uploaded files are written.
+const UPLOAD_DIR_VAR: &str = "CODEC_UPLOAD_DIR";
+const TCP_LOCAL_PORT: u16 = 8888;
+const MESSAGE_BUFFER_SIZE: usize = 1024;
+const DEFAULT_SHELL_TIMEOUT: u64 = 180;
+const MAX_FILE_SIZE_DOWNLOAD: u64 = 50 * 1024 * 1024; // 50MB (sendDocument bot limit)
+const MAX_FILE_SIZE_UPLOAD: u64 = 20 * 1024 * 1024; // 20MB (getFile bot limit)
+// Headroom under Telegram's 4096-byte message limit after code-fence escaping + fences.
+const OUTPUT_CHUNK_CHARS: usize = 3500;
+
+/// Stand-in id for an update with no identifiable sender (channel posts, poll updates,
+/// deserialization errors). It is never a real Telegram user id, and `resolve_target_user_id`
+/// refuses to authorize it, so senderless updates always fail the access check.
+const NO_SENDER: UserId = UserId(0);
+
+/// How many distinct strangers we remember having flagged. Past this, the oldest is evicted —
+/// bounding memory against a flood of throwaway accounts.
+const MAX_TRACKED_UNAUTHORIZED: usize = 1024;
+/// Rolling window for the notification rate limit.
+const FLAG_WINDOW: Duration = Duration::from_secs(3600);
+/// Most owner notifications emitted per `FLAG_WINDOW`, regardless of how many distinct
+/// strangers show up. Everything over the limit is still logged.
+const MAX_FLAGS_PER_WINDOW: u32 = 10;
+/// Cap on quoted message content in logs and flags.
+const FLAG_PREVIEW_CHARS: usize = 200;
+
+/// Argument `/selfdestruction` requires before it will delete the binary and reboot. A single
+/// mistyped message should not be able to take the machine down.
+const SELFDESTRUCT_CONFIRMATION: &str = "CONFIRM";
+
+/// Build identity: `<git commit hash>_<build date>_<build time>`, stamped by `build.rs` at
+/// compile time. The hash is abbreviated, carries a `-dirty` suffix when built from a modified
+/// working tree, and is `nogit` when built outside a git repository. The timestamp is UTC.
+const VERSION: &str = concat!(
+    env!("CODEC_GIT_HASH"),
+    "_",
+    env!("CODEC_BUILD_DATE"),
+    "_",
+    env!("CODEC_BUILD_TIME")
+);
+
+/// The single authorized user, resolved once by [`init_target_user_id`] during startup.
+static TARGET_USER_ID: OnceLock<UserId> = OnceLock::new();
+
+/// Parse the configured target user id.
+///
+/// There is deliberately no fallback: a missing or invalid value is a hard error that stops
+/// the bot at startup. An access-control default is the kind of setting that gets forgotten,
+/// and the failure mode — a running bot that answers to someone else's account — is silent.
+/// Better to refuse to start and say so.
+///
+/// Returns a ready-to-print error message on failure. Split out from [`init_target_user_id`]
+/// so the validation is testable without touching the process environment or the `OnceLock`.
+fn parse_target_user_id(raw: Option<&str>) -> Result<UserId, String> {
+    let Some(raw) = raw else {
+        return Err(format!(
+            "{var} is not set.\n\n\
+             This bot serves exactly one Telegram user and has no built-in default, so the id \
+             must be supplied explicitly:\n\n    export {var}=<your numeric telegram user id>\n\n\
+             To find your id: start the bot with any placeholder id, send it a message, and read \
+             the `user_id=` field from the DENIED line it logs (run with RUST_LOG=info).",
+            var = TARGET_USER_ID_VAR
+        ));
+    };
+
+    match raw.trim().parse::<u64>() {
+        // Zero is `NO_SENDER`, the sentinel for "this update has no sender". Honoring it would
+        // authorize every senderless update — channel posts above all — and invert the entire
+        // access model.
+        Ok(0) => Err(format!(
+            "{}=0 is not a valid user id: zero is the internal sentinel for an update with no \
+             sender, so accepting it would authorize every senderless update.",
+            TARGET_USER_ID_VAR
+        )),
+        Ok(id) => Ok(UserId(id)),
+        Err(e) => Err(format!(
+            "{}={:?} is not a valid Telegram user id ({}). It must be a positive integer.",
+            TARGET_USER_ID_VAR, raw, e
+        )),
+    }
+}
+
+/// Resolve the authorized user id from the environment and cache it. Must be called once,
+/// early in `main`, before any handler can run.
+fn init_target_user_id() -> Result<UserId> {
+    let raw = match env::var(TARGET_USER_ID_VAR) {
+        Ok(raw) => Some(raw),
+        Err(env::VarError::NotPresent) => None,
+        Err(e) => {
+            anyhow::bail!("{} is set but unreadable: {}", TARGET_USER_ID_VAR, e);
+        }
+    };
+
+    let user_id = parse_target_user_id(raw.as_deref()).map_err(|e| anyhow::anyhow!("{}", e))?;
+    let _ = TARGET_USER_ID.set(user_id);
+    Ok(user_id)
+}
+
+/// The authorized user id.
+///
+/// Panics only if called before [`init_target_user_id`], which would be a wiring bug rather
+/// than a runtime condition — `main` initializes it before the dispatcher starts.
+fn target_user_id() -> UserId {
+    *TARGET_USER_ID
+        .get()
+        .expect("target user id must be initialized in main before any handler runs")
+}
+
+/// Directory uploaded files are written to.
+///
+/// Defaults to the platform's local data directory (`~/.local/share/codec/uploads` on Linux,
+/// `~/Library/Application Support/codec/uploads` on macOS), overridable with
+/// `CODEC_UPLOAD_DIR`. Falls back to a subdirectory of the system temp dir only if the data
+/// directory cannot be determined.
+fn upload_dir() -> PathBuf {
+    if let Some(dir) = env::var_os(UPLOAD_DIR_VAR) {
+        return PathBuf::from(dir);
+    }
+
+    dirs::data_local_dir()
+        .unwrap_or_else(env::temp_dir)
+        .join("codec")
+        .join("uploads")
+}
+
+// Escape special characters for MarkdownV2 (regular text, outside code entities).
+fn escape_markdownv2(text: &str) -> String {
+    text.chars()
+        .map(|c| match c {
+            '_' | '*' | '[' | ']' | '(' | ')' | '~' | '`' | '>' | '#' | '+' | '-' | '=' | '|'
+            | '{' | '}' | '.' | '!' | '\\' => format!("\\{}", c),
+            _ => c.to_string(),
+        })
+        .collect()
+}
+
+// Escape content that lives inside a `pre`/`code` entity: only backslash and backtick matter.
+fn escape_markdownv2_code(text: &str) -> String {
+    text.chars()
+        .map(|c| match c {
+            '\\' | '`' => format!("\\{}", c),
+            _ => c.to_string(),
+        })
+        .collect()
+}
+
+/// Send a message, retrying as plain text if MarkdownV2 parsing fails, instead of panicking.
+async fn send_message_safe(
+    bot: &Bot,
+    chat_id: ChatId,
+    text: String,
+    parse_mode: Option<ParseMode>,
+) -> ResponseResult<teloxide::types::Message> {
+    let mut request = bot.send_message(chat_id, &text);
+    if let Some(mode) = parse_mode {
+        request = request.parse_mode(mode);
+    }
+
+    match request.await {
+        Ok(msg) => Ok(msg),
+        Err(teloxide::RequestError::Api(api_error)) => {
+            let error_message = format!("{:?}", api_error);
+            if error_message.contains("can't parse entities")
+                || error_message.contains("reserved and must be escaped")
+            {
+                warn!("MarkdownV2 parse error, retrying as plain text: {}", error_message);
+                bot.send_message(chat_id, &text).await
+            } else {
+                Err(teloxide::RequestError::Api(api_error))
+            }
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Send program output as one or more MarkdownV2 code blocks.
+///
+/// The *raw* body is chunked first (so we never split a code fence), then each chunk is
+/// escaped for code content and wrapped in a fence. `header_md` (already MarkdownV2-safe) is
+/// prepended to the first chunk only. On a parse-entity error, the chunk is resent as plain text.
+async fn send_output(
+    bot: &Bot,
+    chat_id: ChatId,
+    header_md: Option<&str>,
+    body_raw: &str,
+) -> ResponseResult<()> {
+    let chars: Vec<char> = body_raw.chars().collect();
+    let chunks: Vec<&[char]> = if chars.is_empty() {
+        vec![&[][..]]
+    } else {
+        chars.chunks(OUTPUT_CHUNK_CHARS).collect()
+    };
+
+    for (i, chunk) in chunks.iter().enumerate() {
+        let raw_chunk: String = chunk.iter().collect();
+        let body = if raw_chunk.is_empty() {
+            "(no output)".to_string()
+        } else {
+            escape_markdownv2_code(&raw_chunk)
+        };
+
+        let mut text = String::new();
+        if i == 0 {
+            if let Some(h) = header_md {
+                text.push_str(h);
+                text.push('\n');
+            }
+        }
+        text.push_str("```\n");
+        text.push_str(&body);
+        text.push_str("\n```");
+
+        match bot
+            .send_message(chat_id, &text)
+            .parse_mode(ParseMode::MarkdownV2)
+            .await
+        {
+            Ok(_) => {}
+            Err(teloxide::RequestError::Api(api_error)) => {
+                let error_message = format!("{:?}", api_error);
+                if error_message.contains("can't parse entities")
+                    || error_message.contains("reserved and must be escaped")
+                {
+                    warn!("MarkdownV2 parse error in send_output, sending plain: {}", error_message);
+                    let plain = if i == 0 {
+                        match header_md {
+                            Some(h) => format!("{}\n{}", h, raw_chunk),
+                            None => raw_chunk.clone(),
+                        }
+                    } else {
+                        raw_chunk.clone()
+                    };
+                    bot.send_message(chat_id, plain).await?;
+                } else {
+                    return Err(teloxide::RequestError::Api(api_error));
+                }
+            }
+            Err(e) => return Err(e),
+        }
+
+        tokio::time::sleep(Duration::from_millis(100)).await; // Rate limiting
+    }
+
+    Ok(())
+}
+
+/// What to do about an unauthorized update, as decided by [`FlagTracker::record`].
+#[derive(Debug, PartialEq, Eq)]
+enum FlagDecision {
+    /// Notify the owner. `suppressed` is the number of flags the rate limit dropped since the
+    /// last notification, so the message can admit that it is not the whole picture.
+    Notify { suppressed: u32 },
+    /// Write the audit log line but send nothing — either this stranger has already been
+    /// flagged, or the rate limit is saturated.
+    LogOnly,
+}
+
+/// Decides which unauthorized contacts are worth waking the owner for.
+///
+/// Two limits, both needed. Once-per-user keeps a persistent stranger from becoming a
+/// notification treadmill. The per-window ceiling keeps someone with a pool of throwaway
+/// accounts from doing the same thing at scale — without it, once-per-user is no limit at all.
+/// The set of remembered ids is bounded and evicts oldest-first, so memory can't grow without
+/// end either; an evicted stranger who returns is simply flagged again, which is the safe
+/// direction to err.
+///
+/// Deliberately not persisted across restarts: probing that resumes after a restart is
+/// something the owner should hear about again.
+struct FlagTracker {
+    seen: HashSet<UserId>,
+    order: VecDeque<UserId>,
+    window_started: Instant,
+    window_count: u32,
+    suppressed: u32,
+}
+
+impl FlagTracker {
+    fn new(now: Instant) -> Self {
+        Self {
+            seen: HashSet::new(),
+            order: VecDeque::new(),
+            window_started: now,
+            window_count: 0,
+            suppressed: 0,
+        }
+    }
+
+    fn record(&mut self, user_id: UserId, now: Instant) -> FlagDecision {
+        if !self.seen.insert(user_id) {
+            return FlagDecision::LogOnly;
+        }
+        self.order.push_back(user_id);
+        while self.order.len() > MAX_TRACKED_UNAUTHORIZED {
+            if let Some(evicted) = self.order.pop_front() {
+                self.seen.remove(&evicted);
+            }
+        }
+
+        if now.duration_since(self.window_started) >= FLAG_WINDOW {
+            self.window_started = now;
+            self.window_count = 0;
+        }
+
+        if self.window_count < MAX_FLAGS_PER_WINDOW {
+            self.window_count += 1;
+            FlagDecision::Notify {
+                suppressed: std::mem::take(&mut self.suppressed),
+            }
+        } else {
+            self.suppressed = self.suppressed.saturating_add(1);
+            FlagDecision::LogOnly
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct BotState {
+    pub current_working_directory: Arc<Mutex<PathBuf>>,
+    pub shell_timeout: Arc<Mutex<u64>>,
+    pub claude_api_key: Arc<Mutex<Option<String>>>,
+    pub commands_map: HashMap<String, String>,
+    pub tcp_started: Arc<AtomicBool>,
+    flags: Arc<Mutex<FlagTracker>>,
+}
+
+impl Default for BotState {
+    fn default() -> Self {
+        let mut commands_map = HashMap::new();
+        commands_map.insert("Who logged".to_string(), "who".to_string());
+        commands_map.insert("IP Address".to_string(), ip_address_command().to_string());
+
+        Self {
+            current_working_directory: Arc::new(Mutex::new(env::current_dir().unwrap())),
+            shell_timeout: Arc::new(Mutex::new(DEFAULT_SHELL_TIMEOUT)),
+            claude_api_key: Arc::new(Mutex::new(None)),
+            commands_map,
+            tcp_started: Arc::new(AtomicBool::new(false)),
+            flags: Arc::new(Mutex::new(FlagTracker::new(Instant::now()))),
+        }
+    }
+}
+
+#[derive(BotCommands, Clone)]
+#[command(rename_rule = "lowercase", description = "These commands are supported:")]
+enum Command {
+    #[command(description = "Display this help message")]
+    Help,
+    #[command(description = "Show build version (commit hash and build timestamp)")]
+    Version,
+    #[command(description = "Show user information")]
+    Info,
+    #[command(description = "Echo the provided text")]
+    Echo { text: String },
+    #[command(description = "Execute shell command synchronously")]
+    Cmd { command: String },
+    #[command(description = "Execute shell command asynchronously")]
+    Shell { command: String },
+    #[command(description = "Change current working directory")]
+    Cd { path: String },
+    #[command(description = "Set/get shell command timeout")]
+    Cmdtimeout { seconds: String },
+    #[command(description = "Send request to Claude AI")]
+    Agent { request: String },
+    #[command(description = "Set Claude API key (your message is deleted immediately)")]
+    Agentkey { api_key: String },
+    #[command(description = "Download file from filesystem")]
+    Download { file_path: String },
+    #[command(description = "Start TCP server")]
+    Start,
+    #[command(description = "Delete this binary and reboot; requires: /selfdestruction CONFIRM")]
+    Selfdestruction { confirm: String },
+    #[command(description = "Exit the bot")]
+    Exit,
+}
+
+fn check_user(user_id: UserId) -> bool {
+    user_id == target_user_id()
+}
+
+/// The sender of an update, or [`NO_SENDER`] when it has none.
+fn update_sender(upd: &Update) -> UserId {
+    upd.user().map(|u| u.id).unwrap_or(NO_SENDER)
+}
+
+/// Quote untrusted text for a log line or a flag: control characters flattened to spaces so a
+/// hostile payload can't forge log lines, length capped, and the result `Debug`-quoted.
+fn preview(text: &str) -> String {
+    let flat: String = text
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(FLAG_PREVIEW_CHARS)
+        .collect();
+
+    if text.chars().count() > FLAG_PREVIEW_CHARS {
+        format!("{:?}…", flat)
+    } else {
+        format!("{:?}", flat)
+    }
+}
+
+/// One-line description of a message's payload — text if there is any, otherwise the media
+/// kind plus its caption.
+fn describe_message(msg: &Message) -> String {
+    if let Some(text) = msg.text() {
+        return format!("text {}", preview(text));
+    }
+
+    let kind = if msg.photo().is_some() {
+        "photo"
+    } else if msg.voice().is_some() {
+        "voice note"
+    } else if msg.video_note().is_some() {
+        "video note"
+    } else if msg.video().is_some() {
+        "video"
+    } else if msg.audio().is_some() {
+        "audio"
+    } else if msg.animation().is_some() {
+        "animation"
+    } else if msg.sticker().is_some() {
+        "sticker"
+    } else if msg.document().is_some() {
+        "document"
+    } else if msg.location().is_some() {
+        "location"
+    } else if msg.venue().is_some() {
+        "venue"
+    } else if msg.contact().is_some() {
+        "contact"
+    } else if msg.poll().is_some() {
+        "poll"
+    } else if msg.dice().is_some() {
+        "dice"
+    } else if msg.new_chat_members().is_some() {
+        "chat members added"
+    } else if msg.left_chat_member().is_some() {
+        "chat member left"
+    } else {
+        "no text or recognized media"
+    };
+
+    match msg.caption() {
+        Some(caption) => format!("{} with caption {}", kind, preview(caption)),
+        None => kind.to_string(),
+    }
+}
+
+/// One-line description of any update kind, so the audit log records what a stranger actually
+/// sent rather than merely that they made contact.
+fn describe_update(upd: &Update) -> String {
+    match &upd.kind {
+        UpdateKind::Message(m) => format!("message: {}", describe_message(m)),
+        UpdateKind::EditedMessage(m) => format!("edited message: {}", describe_message(m)),
+        UpdateKind::ChannelPost(m) => format!("channel post: {}", describe_message(m)),
+        UpdateKind::EditedChannelPost(m) => {
+            format!("edited channel post: {}", describe_message(m))
+        }
+        UpdateKind::InlineQuery(q) => format!("inline query: {}", preview(&q.query)),
+        UpdateKind::ChosenInlineResult(r) => {
+            format!("chosen inline result: {}", preview(&r.result_id))
+        }
+        UpdateKind::CallbackQuery(q) => match &q.data {
+            Some(data) => format!("callback query: {}", preview(data)),
+            None => "callback query (no data)".to_string(),
+        },
+        UpdateKind::ShippingQuery(_) => "shipping query".to_string(),
+        UpdateKind::PreCheckoutQuery(_) => "pre-checkout query".to_string(),
+        UpdateKind::Poll(_) => "poll state update".to_string(),
+        UpdateKind::PollAnswer(_) => "poll answer".to_string(),
+        UpdateKind::MyChatMember(m) => format!(
+            "my_chat_member: {} -> {}",
+            preview(&format!("{:?}", m.old_chat_member.kind)),
+            preview(&format!("{:?}", m.new_chat_member.kind))
+        ),
+        UpdateKind::ChatMember(m) => format!(
+            "chat_member: {} -> {}",
+            preview(&format!("{:?}", m.old_chat_member.kind)),
+            preview(&format!("{:?}", m.new_chat_member.kind))
+        ),
+        UpdateKind::ChatJoinRequest(_) => "chat join request".to_string(),
+        UpdateKind::Error(_) => "unparsable update".to_string(),
+    }
+}
+
+/// Terminal handler for every update that did not come from the authorized user.
+///
+/// It never replies to the sender — the stranger gets total silence, and cannot even tell
+/// whether the bot is running. All it does is write an audit line and, subject to
+/// [`FlagTracker`]'s once-per-user rule and rate limit, forward a flag to the owner.
+///
+/// Registered as the first branch of the handler tree, so it applies to every update kind
+/// rather than only the ones with a dedicated handler.
+async fn handle_unauthorized(bot: Bot, upd: Update, state: BotState) -> ResponseResult<()> {
+    let user = upd.user();
+    let user_id = user.map(|u| u.id).unwrap_or(NO_SENDER);
+    let username = user
+        .and_then(|u| u.username.as_deref())
+        .unwrap_or("(none)")
+        .to_string();
+    let name = user.map(|u| u.full_name()).unwrap_or_else(|| "(none)".to_string());
+    let chat = upd
+        .chat()
+        .map(|c| c.id.to_string())
+        .unwrap_or_else(|| "(none)".to_string());
+    let what = describe_update(&upd);
+
+    warn!(
+        "DENIED update_id={} user_id={} username=@{} name={} chat={} | {}",
+        upd.id,
+        user_id,
+        username,
+        preview(&name),
+        chat,
+        what
+    );
+
+    let suppressed = {
+        let mut tracker = state.flags.lock().await;
+        match tracker.record(user_id, Instant::now()) {
+            FlagDecision::Notify { suppressed } => suppressed,
+            FlagDecision::LogOnly => return Ok(()),
+        }
+    };
+
+    // Plain text, no parse mode: the payload is attacker-controlled and there is no reason to
+    // hand it a markup parser.
+    let mut flag = format!(
+        "⚠️ Unauthorized contact\n\nuser id: {}\nusername: @{}\nname: {}\nchat: {}\nsent: {}",
+        user_id, username, name, chat, what
+    );
+    if suppressed > 0 {
+        flag.push_str(&format!(
+            "\n\n({} further attempt(s) were logged but not sent, per the rate limit)",
+            suppressed
+        ));
+    }
+
+    if let Err(e) = bot.send_message(target_user_id(), flag).await {
+        error!("Failed to send unauthorized-access flag: {}", e);
+    }
+
+    Ok(())
+}
+
+/// Fail-closed second layer for the owner-only message handlers.
+///
+/// The dispatcher's gate branch should already have consumed anything from a stranger, so a
+/// `false` here means the handler tree was rewired incorrectly. Drop the update and log loudly
+/// rather than trusting the tree's shape.
+fn owner_only(msg: &Message, handler: &str) -> bool {
+    let user_id = msg.from().map(|user| user.id).unwrap_or(NO_SENDER);
+    if check_user(user_id) {
+        return true;
+    }
+    error!(
+        "BUG: unauthorized user {} reached {} — the access gate branch did not consume this \
+         update; dropping it",
+        user_id, handler
+    );
+    false
+}
+
+// File-based storage functions as fallback for when keyring is unavailable
+fn get_api_key_file_path() -> Result<PathBuf> {
+    let config_dir = dirs::config_dir()
+        .context("Failed to get config directory")?
+        .join("codec");
+    std::fs::create_dir_all(&config_dir)?;
+    // Owner-only directory; this is the real confidentiality boundary for the stored key.
+    std::fs::set_permissions(&config_dir, std::fs::Permissions::from_mode(0o700))?;
+    Ok(config_dir.join("claude_api_key.enc"))
+}
+
+/// Derive an obfuscation key from the hostname.
+///
+/// NOTE: this is NOT cryptographic. The hostname is not secret, so anyone who can read the
+/// encrypted file can also reconstruct this key. It only obfuscates the key at rest.
+/// Confidentiality relies entirely on the 0600 file / 0700 directory permissions.
+fn derive_obfuscation_key_from_hostname() -> Result<[u8; 32]> {
+    let hostname = hostname::get()
+        .context("Failed to get hostname")?
+        .to_string_lossy()
+        .to_string();
+
+    let mut key = [0u8; 32];
+    let hostname_bytes = hostname.as_bytes();
+    for (i, byte) in hostname_bytes.iter().cycle().take(32).enumerate() {
+        key[i] = byte.wrapping_add(i as u8);
+    }
+    Ok(key)
+}
+
+fn encrypt_api_key(api_key: &str) -> Result<String> {
+    let key = derive_obfuscation_key_from_hostname()?;
+    let cipher = Aes256Gcm::new_from_slice(&key)
+        .map_err(|e| anyhow::anyhow!("Invalid key length: {}", e))?;
+
+    let mut nonce_bytes = [0u8; 12];
+    rand::thread_rng().fill_bytes(&mut nonce_bytes);
+    let nonce = Nonce::from_slice(&nonce_bytes);
+
+    let ciphertext = cipher
+        .encrypt(nonce, api_key.as_bytes())
+        .map_err(|e| anyhow::anyhow!("Encryption failed: {}", e))?;
+
+    let mut result = nonce_bytes.to_vec();
+    result.extend_from_slice(&ciphertext);
+
+    Ok(general_purpose::STANDARD.encode(result))
+}
+
+fn decrypt_api_key(encrypted_data: &str) -> Result<String> {
+    let key = derive_obfuscation_key_from_hostname()?;
+    let cipher = Aes256Gcm::new_from_slice(&key)
+        .map_err(|e| anyhow::anyhow!("Invalid key length: {}", e))?;
+
+    let data = general_purpose::STANDARD.decode(encrypted_data)?;
+    if data.len() < 12 {
+        return Err(anyhow::anyhow!("Invalid encrypted data"));
+    }
+
+    let (nonce_bytes, ciphertext) = data.split_at(12);
+    let nonce = Nonce::from_slice(nonce_bytes);
+
+    let plaintext = cipher
+        .decrypt(nonce, ciphertext)
+        .map_err(|e| anyhow::anyhow!("Decryption failed: {}", e))?;
+
+    String::from_utf8(plaintext).context("Invalid UTF-8 in decrypted data")
+}
+
+async fn save_api_key_to_file(api_key: &str) -> Result<()> {
+    let file_path = get_api_key_file_path()?;
+    let encrypted = encrypt_api_key(api_key)?;
+    tokio::fs::write(&file_path, encrypted).await?;
+    // Owner read/write only.
+    tokio::fs::set_permissions(&file_path, std::fs::Permissions::from_mode(0o600)).await?;
+    Ok(())
+}
+
+async fn load_api_key_from_file() -> Option<String> {
+    let file_path = get_api_key_file_path().ok()?;
+    if !file_path.exists() {
+        return None;
+    }
+
+    let encrypted_data = tokio::fs::read_to_string(file_path).await.ok()?;
+    decrypt_api_key(&encrypted_data).ok()
+}
+
+async fn load_claude_api_key() -> Option<String> {
+    let hostname = hostname::get().ok()?.to_string_lossy().to_string();
+
+    // First try to load from keyring
+    if let Ok(entry) = Entry::new("claude", &hostname) {
+        if let Ok(password) = entry.get_password() {
+            info!("Claude API key loaded from keyring");
+            return Some(password);
+        }
+    }
+
+    // Fallback to file-based storage
+    if let Some(api_key) = load_api_key_from_file().await {
+        info!("Claude API key loaded from file storage");
+        return Some(api_key);
+    }
+
+    None
+}
+
+async fn save_claude_api_key(api_key: &str) -> Result<()> {
+    let hostname = hostname::get()
+        .context("Failed to get hostname")?
+        .to_string_lossy()
+        .to_string();
+
+    // First try to save to keyring
+    if let Ok(entry) = Entry::new("claude", &hostname) {
+        match entry.set_password(api_key) {
+            Ok(()) => {
+                info!("Claude API key saved to keyring");
+                return Ok(());
+            }
+            Err(e) => {
+                warn!("Failed to save API key to keyring: {}. Falling back to file storage.", e);
+            }
+        }
+    }
+
+    // Fallback to file-based storage
+    save_api_key_to_file(api_key)
+        .await
+        .context("Failed to save API key to file storage")?;
+    info!("Claude API key saved to file storage");
+    Ok(())
+}
+
+/// The interface-listing command appropriate for the host OS.
+/// macOS ships `ifconfig`, Windows ships `ipconfig`, and Linux/Ubuntu ship iproute2 (`ip`).
+fn ip_address_command() -> &'static str {
+    match std::env::consts::OS {
+        "macos" => "ifconfig",
+        "windows" => "ipconfig",
+        _ => "ip addr", // linux/ubuntu and other unixes
+    }
+}
+
+/// The shell and its "run this string" flag for the OS this binary was built for.
+fn command_shell() -> (&'static str, &'static str) {
+    if cfg!(windows) {
+        ("cmd", "/C")
+    } else {
+        ("zsh", "-lc")
+    }
+}
+
+async fn process_multiline_command(command: &str) -> String {
+    // Convert literal "\n" sequences to real newlines, then join lines with the shell's
+    // command separator (`&` on Windows cmd, `;` on POSIX shells).
+    let separator = if cfg!(windows) { " & " } else { "; " };
+    let command = command.replace("\\n", "\n");
+    if command.contains('\n') {
+        command
+            .split('\n')
+            .map(|line| line.trim())
+            .filter(|line| !line.is_empty())
+            .collect::<Vec<_>>()
+            .join(separator)
+    } else {
+        command
+    }
+}
+
+async fn execute_command_sync(
+    command: &str,
+    working_dir: &PathBuf,
+    timeout_secs: u64,
+) -> Result<String> {
+    // Process multiline commands
+    let processed_command = process_multiline_command(command).await;
+
+    let (shell, shell_flag) = command_shell();
+    let mut cmd = TokioCommand::new(shell);
+    cmd.arg(shell_flag)
+        .arg(&processed_command)
+        .current_dir(working_dir)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let output = if timeout_secs == 0 {
+        cmd.output().await?
+    } else {
+        timeout(Duration::from_secs(timeout_secs), cmd.output())
+            .await
+            .context("Command timed out")??
+    };
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+
+    if output.status.success() {
+        Ok(stdout.to_string())
+    } else {
+        Ok(format!(
+            "Exit code: {}\nSTDOUT:\n{}\nSTDERR:\n{}",
+            output.status.code().unwrap_or(-1),
+            stdout,
+            stderr
+        ))
+    }
+}
+
+async fn execute_command_async(
+    command: String,
+    working_dir: PathBuf,
+    timeout_secs: u64,
+    bot: Bot,
+    chat_id: ChatId,
+) {
+    let result = execute_command_sync(&command, &working_dir, timeout_secs).await;
+
+    let (status_emoji, output) = match result {
+        Ok(output) => ("✅", output),
+        Err(e) => ("❌", e.to_string()),
+    };
+
+    let header = format!("{} Command: `{}`", status_emoji, escape_markdownv2_code(&command));
+
+    if let Err(e) = send_output(&bot, chat_id, Some(&header), &output).await {
+        error!("Failed to send async command result: {}", e);
+    }
+}
+
+/// Bind the TCP listener synchronously so the caller learns whether the port is available
+/// *before* marking the server as started or replying to the user.
+async fn bind_tcp_server() -> Result<TcpListener> {
+    let addr = format!("127.0.0.1:{}", TCP_LOCAL_PORT);
+    TcpListener::bind(&addr).await.map_err(Into::into)
+}
+
+/// Run the accept loop for an already-bound listener. Never returns while accepting.
+async fn run_tcp_server(listener: TcpListener, bot: Bot) {
+    let addr = listener
+        .local_addr()
+        .map(|a| a.to_string())
+        .unwrap_or_else(|_| format!("127.0.0.1:{}", TCP_LOCAL_PORT));
+    info!("TCP server started on {}", addr);
+
+    // Send startup message
+    if let Err(e) = bot
+        .send_message(target_user_id(), format!("TCP server started on {}", addr))
+        .await
+    {
+        error!("Failed to send TCP server startup message: {}", e);
+    }
+
+    loop {
+        match listener.accept().await {
+            Ok((socket, addr)) => {
+                info!("Accepted connection from {}", addr);
+                let bot_clone = bot.clone();
+                tokio::spawn(handle_tcp_client(socket, bot_clone));
+            }
+            Err(e) => {
+                error!("Failed to accept TCP connection: {}", e);
+            }
+        }
+    }
+}
+
+async fn handle_tcp_client(mut socket: TcpStream, bot: Bot) {
+    let mut buffer = vec![0; MESSAGE_BUFFER_SIZE];
+
+    loop {
+        match socket.read(&mut buffer).await {
+            Ok(0) => break, // Connection closed
+            Ok(n) => {
+                let text = String::from_utf8_lossy(&buffer[..n]).to_string();
+
+                let (message, parse_mode) = if let Some(rest) = text.strip_prefix("\\md") {
+                    (rest.to_string(), Some(ParseMode::MarkdownV2))
+                } else {
+                    (text, None)
+                };
+
+                if let Err(e) = bot
+                    .send_message(target_user_id(), message)
+                    .parse_mode(parse_mode.unwrap_or(ParseMode::Html))
+                    .await
+                {
+                    error!("Failed to send TCP message to Telegram: {}", e);
+                    break;
+                }
+            }
+            Err(e) => {
+                error!("Failed to read from TCP socket: {}", e);
+                break;
+            }
+        }
+    }
+}
+
+async fn handle_claude_request(
+    request: String,
+    api_key: String,
+    working_dir: PathBuf,
+    timeout_secs: u64,
+    bot: Bot,
+    chat_id: ChatId,
+) {
+    let mut cmd = TokioCommand::new("npx");
+    cmd.arg("@anthropic-ai/claude-code")
+        .arg("-p")
+        .arg("--dangerously-skip-permissions")
+        .arg(&request)
+        .current_dir(&working_dir)
+        .env("ANTHROPIC_API_KEY", &api_key)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let result = if timeout_secs == 0 {
+        cmd.output().await
+    } else {
+        timeout(Duration::from_secs(timeout_secs), cmd.output())
+            .await
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "Command timed out"))
+            .and_then(|res| res)
+    };
+
+    let (status_emoji, output) = match result {
+        Ok(output) => {
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            if output.status.success() {
+                ("✅", stdout.to_string())
+            } else {
+                ("❌", format!("STDOUT:\n{}\nSTDERR:\n{}", stdout, stderr))
+            }
+        }
+        Err(e) => ("💥", format!("Error executing Claude Code: {}", e)),
+    };
+
+    let header = format!("{} Claude Response:", status_emoji);
+
+    if let Err(e) = send_output(&bot, chat_id, Some(&header), &output).await {
+        error!("Failed to send Claude response: {}", e);
+    }
+}
+
+async fn create_custom_keyboard(commands_map: &HashMap<String, String>) -> ReplyMarkup {
+    let keyboard: Vec<Vec<KeyboardButton>> = commands_map
+        .keys()
+        .map(|caption| vec![KeyboardButton::new(caption.clone())])
+        .collect();
+
+    ReplyMarkup::Keyboard(
+        KeyboardMarkup::new(keyboard)
+            .one_time_keyboard(true)
+            .resize_keyboard(true),
+    )
+}
+
+async fn command_handler(
+    bot: Bot,
+    msg: Message,
+    cmd: Command,
+    state: BotState,
+) -> ResponseResult<()> {
+    if !owner_only(&msg, "command_handler") {
+        return Ok(());
+    }
+
+    match cmd {
+        Command::Help => {
+            let help_text = r#"
+/start - start tcp server on localhost:8888; will echo everything client sends
+/cmd <command> - execute shell command synchronously (blocks bot). Supports multiline commands.
+/cd <path> - change current working directory for shell commands
+/shell <command> - execute shell command asynchronously (non-blocking). Supports multiline commands.
+/cmdtimeout [seconds] - set/get shell command timeout (0 = no timeout, default: 180s)
+/agent <request> - send request to Claude AI in non-interactive mode
+/agentkey <api_key> - set Claude API key for /agent command (your message is deleted right away)
+/info - prints info
+/version - print build version (<git commit hash>_<build date>_<build time>)
+/echo - echo test
+/download <file_path> - send a file from local filesystem via Telegram (max 50MB)
+/selfdestruction CONFIRM - remove this binary and reboot the system (irreversible; the
+                           CONFIRM argument is required, and the reboot is skipped if the
+                           binary cannot be removed)
+/exit
+
+File Upload: Send any file via Telegram and it is saved to the upload directory (max 20MB).
+             Default: platform data dir + /codec/uploads; override with CODEC_UPLOAD_DIR.
+             /version and the startup log both print the path in use.
+
+Multiline commands: Use newlines to separate commands, they will be joined with semicolons (;)
+
+Claude AI Integration:
+1. Set API key: /agentkey sk-ant-api03-xxxxx
+2. Send request: /agent Create a Python script that reads a file
+"#;
+            bot.send_message(msg.chat.id, help_text).await?;
+        }
+        Command::Version => {
+            // Sent as a code block so the version string can be copied verbatim; its
+            // separators (`-`, `.`, `:`) are all MarkdownV2 specials outside one.
+            // Also reports the resolved upload directory: it is configurable, and reading the
+            // startup log is not an option when the bot is being used from a phone.
+            let body = format!(
+                "{}\n\ncrate:   codec {}\ncommit:  {}\nbuilt:   {} {} UTC\nuploads: {}",
+                VERSION,
+                env!("CARGO_PKG_VERSION"),
+                env!("CODEC_GIT_HASH"),
+                env!("CODEC_BUILD_DATE"),
+                env!("CODEC_BUILD_TIME"),
+                upload_dir().display(),
+            );
+            send_output(&bot, msg.chat.id, Some("🏷️ Version"), &body).await?;
+        }
+        Command::Info => {
+            let (username, uid) = match msg.from() {
+                Some(user) => (
+                    user.username.clone().unwrap_or_else(|| "N/A".to_string()),
+                    user.id.to_string(),
+                ),
+                None => ("N/A".to_string(), "N/A".to_string()),
+            };
+            let header = escape_markdownv2(&format!(
+                "User: {}, ID: {}, Chat: {}",
+                username, uid, msg.chat.id
+            ));
+            let body = format!("{:?}", msg);
+            send_output(&bot, msg.chat.id, Some(&header), &body).await?;
+        }
+        Command::Echo { text } => {
+            bot.send_message(msg.chat.id, text).await?;
+        }
+        Command::Cmd { command } => {
+            let working_dir = state.current_working_directory.lock().await.clone();
+            let timeout_secs = *state.shell_timeout.lock().await;
+
+            match execute_command_sync(&command, &working_dir, timeout_secs).await {
+                Ok(output) => {
+                    send_output(&bot, msg.chat.id, None, &output).await?;
+                }
+                Err(e) => {
+                    let error_message = format!("❌ Error: {}", e);
+                    bot.send_message(msg.chat.id, error_message).await?;
+                }
+            }
+        }
+        Command::Shell { command } => {
+            let working_dir = state.current_working_directory.lock().await.clone();
+            let timeout_secs = *state.shell_timeout.lock().await;
+
+            tokio::spawn(execute_command_async(
+                command,
+                working_dir,
+                timeout_secs,
+                bot,
+                msg.chat.id,
+            ));
+        }
+        Command::Cd { path } => {
+            let path = if path == "~" {
+                dirs::home_dir().unwrap_or_else(|| PathBuf::from("/"))
+            } else if path.starts_with('/') {
+                PathBuf::from(path)
+            } else {
+                let current_dir = state.current_working_directory.lock().await.clone();
+                current_dir.join(path)
+            };
+
+            match std::fs::metadata(&path) {
+                Ok(metadata) if metadata.is_dir() => {
+                    let old_dir = {
+                        let mut current_dir = state.current_working_directory.lock().await;
+                        let old = current_dir.clone();
+                        *current_dir = path.clone();
+                        old
+                    };
+
+                    let response = format!(
+                        "✅ Changed directory:\n📂 From: `{}`\n📁 To: `{}`",
+                        old_dir.display(),
+                        path.display()
+                    );
+                    bot.send_message(msg.chat.id, escape_markdownv2(&response))
+                        .parse_mode(ParseMode::MarkdownV2)
+                        .await?;
+                }
+                Ok(_) => {
+                    bot.send_message(
+                        msg.chat.id,
+                        format!(
+                            "❌ Path is not a directory: `{}`",
+                            escape_markdownv2(&path.display().to_string())
+                        ),
+                    )
+                    .parse_mode(ParseMode::MarkdownV2)
+                    .await?;
+                }
+                Err(_) => {
+                    bot.send_message(
+                        msg.chat.id,
+                        format!(
+                            "❌ Directory not found: `{}`",
+                            escape_markdownv2(&path.display().to_string())
+                        ),
+                    )
+                    .parse_mode(ParseMode::MarkdownV2)
+                    .await?;
+                }
+            }
+        }
+        Command::Cmdtimeout { seconds } => {
+            if !seconds.is_empty() {
+                match seconds.parse::<u64>() {
+                    Ok(new_timeout) => {
+                        let old_timeout = {
+                            let mut timeout = state.shell_timeout.lock().await;
+                            let old = *timeout;
+                            *timeout = new_timeout;
+                            old
+                        };
+
+                        let old_display = if old_timeout == 0 {
+                            "no timeout".to_string()
+                        } else {
+                            format!("{}s", old_timeout)
+                        };
+                        let new_display = if new_timeout == 0 {
+                            "no timeout".to_string()
+                        } else {
+                            format!("{}s", new_timeout)
+                        };
+
+                        bot.send_message(
+                            msg.chat.id,
+                            format!(
+                                "✅ Shell command timeout updated: {} to {}",
+                                escape_markdownv2(&old_display),
+                                escape_markdownv2(&new_display)
+                            ),
+                        )
+                        .parse_mode(ParseMode::MarkdownV2)
+                        .await?;
+                    }
+                    Err(_) => {
+                        bot.send_message(msg.chat.id, "❌ Invalid timeout value. Please provide 0 (no timeout) or a positive integer (seconds)")
+                            .await?;
+                    }
+                }
+            } else {
+                let current_timeout = *state.shell_timeout.lock().await;
+                let display = if current_timeout == 0 {
+                    "no timeout".to_string()
+                } else {
+                    format!("{} seconds", current_timeout)
+                };
+                bot.send_message(
+                    msg.chat.id,
+                    format!(
+                        "⏱️ Current shell command timeout: {}\n\nUsage: /cmdtimeout <seconds> (0 = no timeout)",
+                        escape_markdownv2(&display)
+                    ),
+                )
+                .await?;
+            }
+        }
+        Command::Agentkey { api_key } => {
+            // The command message contains the key in cleartext, and it is now sitting in this
+            // chat's history on Telegram's servers and on every synced device. Delete it before
+            // anything else — including validation, which can return early, and the keyring
+            // write, which can fail or block. A key typed into a chat is exposed until removed.
+            //
+            // Bots may delete incoming messages in private chats; in a group this needs the
+            // can_delete_messages right, so it can legitimately fail. Report that rather than
+            // letting the owner assume the key is gone.
+            let deletion = bot.delete_message(msg.chat.id, msg.id).await;
+            if let Err(e) = &deletion {
+                warn!("Could not delete the /agentkey message holding the API key: {}", e);
+            }
+            let leak_warning = if deletion.is_err() {
+                "\n\n⚠️ Could not delete your message — the key is still in this chat's history. \
+                 Delete it manually, and consider it compromised."
+            } else {
+                ""
+            };
+
+            if api_key.len() < 10 {
+                bot.send_message(
+                    msg.chat.id,
+                    format!(
+                        "❌ Invalid API key. Please provide a valid Claude API key.{}",
+                        leak_warning
+                    ),
+                )
+                .await?;
+                return Ok(());
+            }
+
+            match save_claude_api_key(&api_key).await {
+                Ok(()) => {
+                    *state.claude_api_key.lock().await = Some(api_key.clone());
+                    let masked_key = format!(
+                        "{}…({} chars)",
+                        api_key.chars().take(6).collect::<String>(),
+                        api_key.len()
+                    );
+                    bot.send_message(
+                        msg.chat.id,
+                        format!(
+                            "✅ Claude API key set successfully: {}{}",
+                            masked_key, leak_warning
+                        ),
+                    )
+                    .await?;
+                }
+                Err(e) => {
+                    bot.send_message(
+                        msg.chat.id,
+                        format!("❌ Error storing API key: {}{}", e, leak_warning),
+                    )
+                    .await?;
+                }
+            }
+        }
+        Command::Agent { request } => {
+            let api_key = {
+                let key_guard = state.claude_api_key.lock().await;
+                key_guard.clone()
+            };
+
+            let api_key = match api_key {
+                Some(key) => key,
+                None => match load_claude_api_key().await {
+                    Some(key) => key,
+                    None => {
+                        bot.send_message(
+                            msg.chat.id,
+                            "❌ No Claude API key set\\. Use `/agentkey <api_key>` first\\.",
+                        )
+                        .parse_mode(ParseMode::MarkdownV2)
+                        .await?;
+                        return Ok(());
+                    }
+                },
+            };
+
+            let processing_msg =
+                format!("🤖 Processing request with Claude\n\n📝 Request: `{}`", request);
+            bot.send_message(msg.chat.id, escape_markdownv2(&processing_msg))
+                .parse_mode(ParseMode::MarkdownV2)
+                .await?;
+
+            let working_dir = state.current_working_directory.lock().await.clone();
+            let timeout_secs = *state.shell_timeout.lock().await;
+
+            tokio::spawn(handle_claude_request(
+                request,
+                api_key,
+                working_dir,
+                timeout_secs,
+                bot,
+                msg.chat.id,
+            ));
+        }
+        Command::Download { file_path } => {
+            let path = PathBuf::from(&file_path);
+
+            match std::fs::metadata(&path) {
+                Ok(metadata) if metadata.is_file() => {
+                    if metadata.len() > MAX_FILE_SIZE_DOWNLOAD {
+                        let error_msg = format!(
+                            "❌ File too large: {:.1}MB (max: 50MB)",
+                            metadata.len() as f64 / 1024.0 / 1024.0
+                        );
+                        bot.send_message(msg.chat.id, escape_markdownv2(&error_msg)).await?;
+                        return Ok(());
+                    }
+
+                    let upload_message = format!(
+                        "📤 Uploading file: `{}` ({:.1}KB)",
+                        &file_path,
+                        metadata.len() as f64 / 1024.0
+                    );
+                    bot.send_message(msg.chat.id, escape_markdownv2(&upload_message))
+                        .parse_mode(ParseMode::MarkdownV2)
+                        .await?;
+
+                    let file = InputFile::file(&path);
+                    let filename = path.file_name().unwrap().to_string_lossy();
+                    let caption = format!(
+                        "📁 File: {}\n📂 Path: `{}`\n📊 Size: {:.1}KB",
+                        filename,
+                        &file_path,
+                        metadata.len() as f64 / 1024.0
+                    );
+                    info!("File download requested: {}", caption);
+                    bot.send_document(msg.chat.id, file)
+                        .caption(escape_markdownv2(&caption))
+                        .parse_mode(ParseMode::MarkdownV2)
+                        .await?;
+
+                    bot.send_message(msg.chat.id, "✅ File sent successfully!").await?;
+                }
+                Ok(_) => {
+                    bot.send_message(
+                        msg.chat.id,
+                        format!("❌ Path is not a file: `{}`", file_path),
+                    )
+                    .await?;
+                }
+                Err(_) => {
+                    bot.send_message(msg.chat.id, format!("❌ File not found: `{}`", file_path))
+                        .await?;
+                }
+            }
+        }
+        Command::Start => {
+            match state
+                .tcp_started
+                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            {
+                Ok(_) => match bind_tcp_server().await {
+                    Ok(listener) => {
+                        let bot_clone = bot.clone();
+                        tokio::spawn(run_tcp_server(listener, bot_clone));
+                        bot.send_message(msg.chat.id, escape_markdownv2("TCP server started."))
+                            .await?;
+                    }
+                    Err(e) => {
+                        // Bind failed — roll back the flag so a later /start can retry.
+                        state.tcp_started.store(false, Ordering::SeqCst);
+                        error!("Failed to start TCP server: {}", e);
+                        bot.send_message(
+                            msg.chat.id,
+                            escape_markdownv2(&format!("❌ Failed to start TCP server: {}", e)),
+                        )
+                        .await?;
+                    }
+                },
+                Err(_) => {
+                    bot.send_message(
+                        msg.chat.id,
+                        escape_markdownv2(&format!(
+                            "TCP server already running on :{}.",
+                            TCP_LOCAL_PORT
+                        )),
+                    )
+                    .await?;
+                }
+            }
+        }
+        Command::Selfdestruction { confirm } => {
+            // Plain text throughout: these messages carry filesystem paths and OS error strings,
+            // and a MarkdownV2 escaping slip on the one command that reboots the machine is not
+            // a trade worth making.
+            if confirm.trim() != SELFDESTRUCT_CONFIRMATION {
+                bot.send_message(
+                    msg.chat.id,
+                    format!(
+                        "⚠️ /selfdestruction deletes this bot's own binary and reboots the \
+                         machine. It cannot be undone, and you will lose remote access.\n\n\
+                         If you are sure, send:\n/selfdestruction {}",
+                        SELFDESTRUCT_CONFIRMATION
+                    ),
+                )
+                .await?;
+                return Ok(());
+            }
+
+            // Resolve the binary path first. The old code fell back to the literal path
+            // "unknown", so an unresolvable exe meant deleting nothing and rebooting anyway —
+            // the machine went down and the binary survived, the worst of both outcomes.
+            let exe_path = match env::current_exe() {
+                Ok(path) => path,
+                Err(e) => {
+                    error!("Self-destruct aborted: cannot resolve own executable path: {}", e);
+                    bot.send_message(
+                        msg.chat.id,
+                        format!(
+                            "❌ Aborted: cannot resolve my own executable path ({}). \
+                             Nothing was removed and the system was NOT rebooted.",
+                            e
+                        ),
+                    )
+                    .await?;
+                    return Ok(());
+                }
+            };
+
+            // Delete before rebooting, and only reboot if the deletion actually happened.
+            // Rebooting with the binary still on disk achieves nothing except downtime.
+            if let Err(e) = std::fs::remove_file(&exe_path) {
+                error!("Self-destruct aborted: failed to remove {}: {}", exe_path.display(), e);
+                bot.send_message(
+                    msg.chat.id,
+                    format!(
+                        "❌ Aborted: failed to remove {} ({}). The system was NOT rebooted.",
+                        exe_path.display(),
+                        e
+                    ),
+                )
+                .await?;
+                return Ok(());
+            }
+
+            warn!("Self-destruct: removed {}, requesting reboot", exe_path.display());
+
+            // Send before spawning the reboot — afterwards there may be no time to.
+            bot.send_message(
+                msg.chat.id,
+                format!("💥 Removed: {}\n🔄 Requesting reboot…", exe_path.display()),
+            )
+            .await?;
+
+            // `sudo reboot now` needs passwordless sudo. A spawn error is reportable; a sudo
+            // failure after a successful spawn is not observable from here, so say "requested"
+            // rather than claiming the machine is going down.
+            if let Err(e) = TokioCommand::new("sudo").args(["reboot", "now"]).spawn() {
+                error!("Failed to spawn reboot: {}", e);
+                bot.send_message(
+                    msg.chat.id,
+                    format!(
+                        "⚠️ Binary was removed, but the reboot could not be started ({}). \
+                         The system is still up — reboot it manually.",
+                        e
+                    ),
+                )
+                .await?;
+            }
+        }
+        Command::Exit => {
+            bot.send_message(msg.chat.id, escape_markdownv2("👋 Goodbye!")).await?;
+            std::process::exit(0);
+        }
+    }
+
+    Ok(())
+}
+
+async fn handle_document(bot: Bot, msg: Message) -> ResponseResult<()> {
+    if !owner_only(&msg, "handle_document") {
+        return Ok(());
+    }
+
+    if let Some(document) = msg.document() {
+        let upload_dir = upload_dir();
+        tokio::fs::create_dir_all(&upload_dir).await?;
+
+        let file_name = document.file_name.clone().unwrap_or_else(|| {
+            format!(
+                "unnamed_file_{}",
+                document.file.id.chars().take(8).collect::<String>()
+            )
+        });
+        let file_size = document.file.size as u64;
+
+        if file_size > MAX_FILE_SIZE_UPLOAD {
+            let size_error_msg = format!(
+                "❌ File too large: {:.1}MB (max: 20MB)",
+                file_size as f64 / 1024.0 / 1024.0
+            );
+            send_message_safe(
+                &bot,
+                msg.chat.id,
+                escape_markdownv2(&size_error_msg),
+                Some(ParseMode::MarkdownV2),
+            )
+            .await?;
+            return Ok(());
+        }
+
+        let receiving_msg = format!(
+            "📥 Receiving file: `{}` ({:.1}KB)",
+            file_name,
+            file_size as f64 / 1024.0
+        );
+        send_message_safe(
+            &bot,
+            msg.chat.id,
+            escape_markdownv2(&receiving_msg),
+            Some(ParseMode::MarkdownV2),
+        )
+        .await?;
+
+        let file = bot.get_file(&document.file.id).await?;
+        let mut file_path = upload_dir.join(&file_name);
+
+        // Handle file name conflicts
+        let mut counter = 1;
+        let original_path = file_path.clone();
+        while file_path.exists() {
+            let stem = original_path.file_stem().unwrap().to_string_lossy();
+            let extension = original_path
+                .extension()
+                .map(|e| format!(".{}", e.to_string_lossy()))
+                .unwrap_or_default();
+            file_path = upload_dir.join(format!("{}_{}{}", stem, counter, extension));
+            counter += 1;
+        }
+
+        // Download file
+        let mut dest = tokio::fs::File::create(&file_path).await?;
+        let mut stream = bot.download_file_stream(&file.path);
+
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk?;
+            dest.write_all(&chunk).await?;
+        }
+
+        let saved_size = tokio::fs::metadata(&file_path).await?.len();
+
+        let save_msg = format!(
+            "✅ File saved successfully!\n📁 Name: `{}`\n📂 Path: `{}`\n📊 Size: {:.1}KB",
+            file_path.file_name().unwrap().to_string_lossy(),
+            file_path.display(),
+            saved_size as f64 / 1024.0
+        );
+        send_message_safe(
+            &bot,
+            msg.chat.id,
+            escape_markdownv2(&save_msg),
+            Some(ParseMode::MarkdownV2),
+        )
+        .await?;
+
+        info!("File uploaded: {} -> {} ({} bytes)", file_name, file_path.display(), saved_size);
+    }
+
+    Ok(())
+}
+
+async fn handle_text(bot: Bot, msg: Message, state: BotState) -> ResponseResult<()> {
+    if !owner_only(&msg, "handle_text") {
+        return Ok(());
+    }
+
+    if let Some(text) = msg.text() {
+        if let Some(command) = state.commands_map.get(text) {
+            let working_dir = state.current_working_directory.lock().await.clone();
+            let timeout_secs = *state.shell_timeout.lock().await;
+
+            match execute_command_sync(command, &working_dir, timeout_secs).await {
+                Ok(output) => {
+                    send_output(&bot, msg.chat.id, None, &output).await?;
+                }
+                Err(e) => {
+                    let error_message = format!("❌ Error: {}", e);
+                    bot.send_message(msg.chat.id, error_message).await?;
+                }
+            }
+        } else {
+            let keyboard = create_custom_keyboard(&state.commands_map).await;
+            bot.send_message(
+                msg.chat.id,
+                escape_markdownv2("Unknown command. Please use the custom keyboard."),
+            )
+            .parse_mode(ParseMode::MarkdownV2)
+            .reply_markup(keyboard)
+            .await?;
+        }
+    }
+
+    Ok(())
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    env_logger::init();
+
+    info!("codec {}", VERSION);
+
+    // Resolve the authorized user id before anything else can reach a handler. A failure here
+    // aborts startup: running with no access rule, or a misparsed one, is worse than not
+    // running at all.
+    let target = init_target_user_id()?;
+    info!("Authorized target user id: {}", target);
+    info!("Upload directory: {}", upload_dir().display());
+
+    // Get bot token from environment variable or keyring
+    let bot_token = if let Ok(token) = env::var("TELEGRAM_BOT_TOKEN") {
+        token
+    } else {
+        let hostname = hostname::get()?.to_string_lossy().to_string();
+        let entry = Entry::new("telegram", &hostname)?;
+        entry.get_password()
+            .context("Failed to get Telegram bot token from keyring. Use: keyring set telegram <hostname> <token> or set TELEGRAM_BOT_TOKEN environment variable")?
+    };
+
+    let bot = Bot::new(bot_token);
+    let state = BotState::default();
+
+    // Load Claude API key if available (load_claude_api_key logs the true source).
+    if let Some(api_key) = load_claude_api_key().await {
+        *state.claude_api_key.lock().await = Some(api_key);
+    }
+
+    // Send startup message
+    if let Err(e) = bot
+        .send_message(target_user_id(), escape_markdownv2("I'm ready to work!"))
+        .await
+    {
+        error!("Failed to send startup message: {}", e);
+    }
+
+    // Start TCP server (auto-start). Only mark it running if the bind actually succeeds,
+    // so a later /start can retry when the port was unavailable at startup.
+    match bind_tcp_server().await {
+        Ok(listener) => {
+            state.tcp_started.store(true, Ordering::SeqCst);
+            let bot_clone = bot.clone();
+            tokio::spawn(run_tcp_server(listener, bot_clone));
+        }
+        Err(e) => {
+            error!("Failed to start TCP server: {}", e);
+        }
+    }
+
+    info!("Starting codec bot...");
+
+    // The access gate MUST stay the first branch. It matches on `Update` rather than `Message`,
+    // so it covers every update kind — messages, edits, channel posts, callback and inline
+    // queries, chat-member changes — and consumes anything not sent by the authorized user.
+    // Without it, update kinds lacking a handler below (a photo, a voice note, a sticker) would
+    // fall off the end of the tree: still silent, but unlogged and unflagged.
+    let handler = dptree::entry()
+        .branch(
+            dptree::filter(|upd: Update| !check_user(update_sender(&upd)))
+                .endpoint(handle_unauthorized),
+        )
+        .branch(
+            Update::filter_message()
+                .branch(
+                    dptree::entry()
+                        .filter_command::<Command>()
+                        .endpoint(command_handler),
+                )
+                .branch(
+                    dptree::filter(|msg: Message| msg.document().is_some())
+                        .endpoint(handle_document),
+                )
+                .branch(dptree::filter(|msg: Message| msg.text().is_some()).endpoint(handle_text)),
+        );
+
+    Dispatcher::builder(bot, handler)
+        .dependencies(dptree::deps![state])
+        .enable_ctrlc_handler()
+        .build()
+        .dispatch()
+        .await;
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_escape_markdownv2_escapes_backslash_and_specials() {
+        assert_eq!(escape_markdownv2("a\\b"), "a\\\\b");
+        assert_eq!(escape_markdownv2("a.b"), "a\\.b");
+        assert_eq!(escape_markdownv2("a`b"), "a\\`b");
+    }
+
+    #[test]
+    fn test_escape_markdownv2_passes_arrow_through() {
+        // Code points > 126 cannot be backslash-escaped; they must pass through unchanged.
+        assert_eq!(escape_markdownv2("a→b"), "a→b");
+    }
+
+    #[test]
+    fn test_escape_markdownv2_code_only_backslash_and_backtick() {
+        assert_eq!(escape_markdownv2_code("a`b\\c"), "a\\`b\\\\c");
+        // Other MarkdownV2 specials are literal inside a code entity.
+        assert_eq!(escape_markdownv2_code("a.b-c!"), "a.b-c!");
+    }
+
+    #[test]
+    fn test_encrypt_decrypt_roundtrip() {
+        let key = "sk-ant-api03-abcdefghij1234567890";
+        let encrypted = encrypt_api_key(key).unwrap();
+        assert_ne!(encrypted, key);
+        let decrypted = decrypt_api_key(&encrypted).unwrap();
+        assert_eq!(decrypted, key);
+    }
+
+    #[test]
+    fn test_ip_address_command_per_os() {
+        let cmd = ip_address_command();
+        // Must resolve to a real tool for one of the three supported platforms.
+        assert!(["ifconfig", "ipconfig", "ip addr"].contains(&cmd));
+        #[cfg(target_os = "macos")]
+        assert_eq!(cmd, "ifconfig");
+        #[cfg(target_os = "windows")]
+        assert_eq!(cmd, "ipconfig");
+        #[cfg(target_os = "linux")]
+        assert_eq!(cmd, "ip addr");
+    }
+
+    #[test]
+    fn test_parse_target_user_id_accepts_valid_ids() {
+        assert_eq!(parse_target_user_id(Some("123456789")), Ok(UserId(123456789)));
+        assert_eq!(parse_target_user_id(Some("  123456789  ")), Ok(UserId(123456789)));
+    }
+
+    #[test]
+    fn test_parse_target_user_id_requires_the_variable() {
+        // No compiled-in fallback: an unset variable must stop startup, not silently authorize
+        // whoever the binary happened to be built for.
+        let err = parse_target_user_id(None).expect_err("unset must be an error");
+        assert!(err.contains(TARGET_USER_ID_VAR), "error should name the variable: {}", err);
+    }
+
+    #[test]
+    fn test_parse_target_user_id_rejects_zero_and_garbage() {
+        // Zero is NO_SENDER; accepting it would authorize every senderless update.
+        assert!(parse_target_user_id(Some("0")).is_err());
+        assert!(parse_target_user_id(Some("")).is_err());
+        assert!(parse_target_user_id(Some("-1")).is_err());
+        assert!(parse_target_user_id(Some("not-a-number")).is_err());
+    }
+
+    #[test]
+    fn test_parse_target_user_id_never_yields_the_no_sender_sentinel() {
+        // The access model rests on this: senderless updates map to NO_SENDER, so no accepted
+        // configuration may ever equal it.
+        for raw in ["0", " 0 ", "00", "+0"] {
+            assert_ne!(parse_target_user_id(Some(raw)).ok(), Some(NO_SENDER), "raw = {:?}", raw);
+        }
+    }
+
+    #[test]
+    fn test_upload_dir_defaults_are_identifiable() {
+        // The default must name the application plainly, so an operator finding this directory
+        // on a machine can tell what put it there.
+        let dir = upload_dir();
+        let shown = dir.display().to_string();
+        assert!(shown.contains("codec"), "upload dir should name the app: {}", shown);
+        assert!(shown.ends_with("uploads"), "upload dir should say what it holds: {}", shown);
+    }
+
+    #[test]
+    fn test_upload_dir_honors_the_override() {
+        // Uses a distinct process-wide variable only this test touches.
+        let expected = "/tmp/codec-upload-dir-test";
+        std::env::set_var(UPLOAD_DIR_VAR, expected);
+        let dir = upload_dir();
+        std::env::remove_var(UPLOAD_DIR_VAR);
+        assert_eq!(dir, PathBuf::from(expected));
+    }
+
+    #[test]
+    fn test_flag_tracker_notifies_once_per_user() {
+        let now = Instant::now();
+        let mut tracker = FlagTracker::new(now);
+
+        assert_eq!(tracker.record(UserId(1), now), FlagDecision::Notify { suppressed: 0 });
+        assert_eq!(tracker.record(UserId(1), now), FlagDecision::LogOnly);
+        assert_eq!(tracker.record(UserId(1), now), FlagDecision::LogOnly);
+        // A different stranger is still worth one notification.
+        assert_eq!(tracker.record(UserId(2), now), FlagDecision::Notify { suppressed: 0 });
+    }
+
+    #[test]
+    fn test_flag_tracker_rate_limits_distinct_users() {
+        let now = Instant::now();
+        let mut tracker = FlagTracker::new(now);
+
+        for i in 0..MAX_FLAGS_PER_WINDOW {
+            assert_eq!(
+                tracker.record(UserId(i as u64 + 1), now),
+                FlagDecision::Notify { suppressed: 0 },
+                "flag {} should be within the window budget",
+                i
+            );
+        }
+
+        // Budget spent: further distinct strangers are logged only, not sent.
+        for i in 0..5u64 {
+            assert_eq!(
+                tracker.record(UserId(1000 + i), now),
+                FlagDecision::LogOnly
+            );
+        }
+    }
+
+    #[test]
+    fn test_flag_tracker_reports_suppressed_count_after_window_rolls() {
+        let start = Instant::now();
+        let mut tracker = FlagTracker::new(start);
+
+        let mut next_id = 1u64;
+        for _ in 0..MAX_FLAGS_PER_WINDOW {
+            tracker.record(UserId(next_id), start);
+            next_id += 1;
+        }
+        // Three strangers arrive while the budget is spent.
+        for _ in 0..3 {
+            assert_eq!(tracker.record(UserId(next_id), start), FlagDecision::LogOnly);
+            next_id += 1;
+        }
+
+        // Once the window rolls over, the next flag admits what was dropped.
+        let later = start + FLAG_WINDOW + Duration::from_secs(1);
+        assert_eq!(
+            tracker.record(UserId(next_id), later),
+            FlagDecision::Notify { suppressed: 3 }
+        );
+        // And the count resets rather than accumulating forever.
+        assert_eq!(
+            tracker.record(UserId(next_id + 1), later),
+            FlagDecision::Notify { suppressed: 0 }
+        );
+    }
+
+    #[test]
+    fn test_flag_tracker_memory_is_bounded() {
+        let now = Instant::now();
+        let mut tracker = FlagTracker::new(now);
+
+        for i in 0..(MAX_TRACKED_UNAUTHORIZED as u64 * 3) {
+            tracker.record(UserId(i + 1), now);
+        }
+
+        assert_eq!(tracker.seen.len(), MAX_TRACKED_UNAUTHORIZED);
+        assert_eq!(tracker.order.len(), MAX_TRACKED_UNAUTHORIZED);
+        // Oldest ids were evicted; the most recent are retained.
+        assert!(!tracker.seen.contains(&UserId(1)));
+        assert!(tracker.seen.contains(&UserId(MAX_TRACKED_UNAUTHORIZED as u64 * 3)));
+    }
+
+    #[test]
+    fn test_preview_flattens_control_chars_and_truncates() {
+        // Newlines must not survive into a log line.
+        assert_eq!(preview("a\nb"), "\"a b\"");
+        assert_eq!(preview("a\tb"), "\"a b\"");
+
+        let long = "x".repeat(FLAG_PREVIEW_CHARS + 50);
+        let out = preview(&long);
+        assert!(out.ends_with('…'), "over-long text must be marked truncated: {}", out);
+        // Quotes + ellipsis around exactly FLAG_PREVIEW_CHARS characters.
+        assert_eq!(out.chars().count(), FLAG_PREVIEW_CHARS + 3);
+
+        let exact = "y".repeat(FLAG_PREVIEW_CHARS);
+        assert!(!preview(&exact).ends_with('…'));
+    }
+
+    #[test]
+    fn test_version_string_shape() {
+        // `<git commit hash>_<build date>_<build time>` — exactly three non-empty parts.
+        let parts: Vec<&str> = VERSION.split('_').collect();
+        assert_eq!(parts.len(), 3, "unexpected version layout: {}", VERSION);
+        assert!(parts.iter().all(|p| !p.is_empty()), "empty component in: {}", VERSION);
+
+        // The date and time components must be the shapes build.rs formats, so a broken
+        // stamp shows up here rather than in a support conversation.
+        assert_eq!(parts[1].len(), "YYYY-MM-DD".len(), "bad build date: {}", parts[1]);
+        assert_eq!(parts[1].matches('-').count(), 2, "bad build date: {}", parts[1]);
+        assert_eq!(parts[2].len(), "HH:MM:SS".len(), "bad build time: {}", parts[2]);
+        assert_eq!(parts[2].matches(':').count(), 2, "bad build time: {}", parts[2]);
+    }
+
+    /// Extract the `confirm` argument teloxide actually parses, so the guard is tested against
+    /// real command parsing rather than an assumption about how a bare command is handled.
+    fn parse_selfdestruct(text: &str) -> String {
+        match Command::parse(text, "codecbot").expect("should parse as a command") {
+            Command::Selfdestruction { confirm } => confirm,
+            _ => panic!("{:?} did not parse as /selfdestruction", text),
+        }
+    }
+
+    #[test]
+    fn test_selfdestruction_requires_exact_confirmation() {
+        // A bare command must not be treated as confirmation.
+        assert_ne!(parse_selfdestruct("/selfdestruction").trim(), SELFDESTRUCT_CONFIRMATION);
+        // Near misses must not either — the guard is case-sensitive on purpose.
+        assert_ne!(parse_selfdestruct("/selfdestruction confirm").trim(), SELFDESTRUCT_CONFIRMATION);
+        assert_ne!(parse_selfdestruct("/selfdestruction yes").trim(), SELFDESTRUCT_CONFIRMATION);
+
+        // Only the exact token proceeds, with surrounding whitespace tolerated.
+        assert_eq!(parse_selfdestruct("/selfdestruction CONFIRM").trim(), SELFDESTRUCT_CONFIRMATION);
+        assert_eq!(
+            parse_selfdestruct("/selfdestruction   CONFIRM  ").trim(),
+            SELFDESTRUCT_CONFIRMATION
+        );
+    }
+
+    #[tokio::test]
+    async fn test_process_multiline_command() {
+        assert_eq!(process_multiline_command("ls -la").await, "ls -la");
+        assert_eq!(process_multiline_command("ls\npwd").await, "ls; pwd");
+        // Literal backslash-n is converted to a real newline first.
+        assert_eq!(process_multiline_command("ls\\npwd").await, "ls; pwd");
+        // Blank lines are stripped and surrounding whitespace trimmed.
+        assert_eq!(process_multiline_command("ls\n\n  pwd  ").await, "ls; pwd");
+    }
+}
