@@ -270,6 +270,10 @@ echo "build finished" | nc 127.0.0.1 8888
 
 Prefix a message with `\md` to have it parsed as MarkdownV2; otherwise it is sent as HTML.
 
+[`examples/notify`](examples/notify) wraps this in a small bash script with no dependencies (it
+connects through bash's `/dev/tcp`): copy it onto your `PATH`, then `notify "build finished"` or
+`make 2>&1 | tail -20 | notify`. It reads `CODEC_TCP_ADDR`/`CODEC_TCP_PORT` like the bot does.
+
 **Bind address.** Defaults to `127.0.0.1:8888`, configurable with `CODEC_TCP_ADDR` and
 `CODEC_TCP_PORT`. The two are separate variables and parsed independently, so IPv6 needs no
 bracket syntax — `CODEC_TCP_ADDR=::1` is written plainly. A `host:port` pair in `CODEC_TCP_ADDR`

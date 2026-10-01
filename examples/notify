@@ -1,0 +1,29 @@
+#!/bin/bash
+# Send a message into your Telegram chat through codec's TCP bridge.
+#
+#   notify "build finished"           # message from arguments
+#   make 2>&1 | tail -20 | notify     # message from a pipe
+#   notify '\md*bold* MarkdownV2'     # a leading \md switches from HTML to MarkdownV2
+#
+# Without \md the text is sent with HTML parsing, so a stray `<` or `&` can make Telegram
+# reject the message. The bridge forwards each read of up to 1024 bytes as its own message,
+# so long input arrives split across several messages.
+#
+# Uses the same address variables as the bot, defaulting to 127.0.0.1:8888. No socat or nc
+# needed: bash's /dev/tcp redirection opens the connection itself.
+
+addr="${CODEC_TCP_ADDR:-127.0.0.1}"
+port="${CODEC_TCP_PORT:-8888}"
+
+# The braces scope the stderr redirect to the connect, hiding bash's own error lines.
+{ exec 3>"/dev/tcp/$addr/$port"; } 2>/dev/null || {
+    echo "notify: cannot connect to codec at $addr:$port" >&2
+    exit 1
+}
+
+if [ "$#" -gt 0 ]; then
+    echo "$@" >&3
+else
+    cat >&3
+fi
+exec 3>&-
