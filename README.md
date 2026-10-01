@@ -28,7 +28,8 @@ machine it runs on: run commands, move files in and out, and drive Claude Code, 
 - Rust (latest stable)
 - A Telegram bot token — create one via [@BotFather](https://t.me/BotFather)
 - Your numeric Telegram user id (see [Finding your user id](#finding-your-user-id))
-- *Optional, for `/agent`:* an installed Claude Code executable, plus a Claude API key
+- *Optional, for `/agent`:* an installed Claude Code executable that is logged in (`claude /login`),
+  or a Claude API key
 - *Optional:* a working system keyring; without one, credentials come from the environment
 
 ## Install
@@ -118,7 +119,9 @@ If the keyring is locked you will need to unlock it first, or use the environmen
 
 ### Claude API key (optional)
 
-Needed only for `/agent`. Either store it out of band:
+Needed only for `/agent`, and only if Claude Code is not already logged in on the machine —
+without a key, `/agent` uses Claude Code's own login. A key, when set, takes precedence over that
+login. Either store it out of band:
 
 ```bash
 keyring set claude $(hostname) <your_claude_api_key>
@@ -219,7 +222,9 @@ message says the reboot was "requested" rather than promising one.
 
 ## Claude integration
 
-1. Set the key: `/agentkey sk-ant-api03-xxxxx` (or via keyring, above)
+1. Authenticate: log Claude Code in once on the machine (`claude /login`), or set an API key
+   with `/agentkey sk-ant-api03-xxxxx` (or via keyring, above). A key, when set, is used instead
+   of the login; the "Processing" reply says which one a request runs with.
 2. Send a prompt: `/agent Create a Python script that reads a file`
 
 The bot runs the installed Claude Code executable in the current working directory.
@@ -230,8 +235,8 @@ configured installation path so automatic updates work. If validation fails, `/a
 disabled with an actionable error.
 Install Claude Code or correct the path, then restart the bot. Protect the executable and
 its parent directories from modification by untrusted users. Project packages and `PATH`
-are never used to select the Claude executable. A timed-out request kills the direct Claude
-process; this does not guarantee termination of subprocesses Claude started.
+are never used to select the Claude executable. Claude runs in its own process group, so a
+timed-out request kills Claude and every tool it started.
 
 > **`--dangerously-skip-permissions` is passed.** Claude Code runs with its permission prompts
 > disabled, so `/agent` can read, write, and execute anything the bot's user can, with no
@@ -442,7 +447,7 @@ network, no clock, and no process environment.
 | `Failed to get Telegram bot token from keyring` | Set `TELEGRAM_BOT_TOKEN`, or store the token in the keyring and unlock it. |
 | Bot ignores you entirely | Your user id doesn't match `CODEC_TARGET_USER_ID`. Run with `RUST_LOG=info` and check the `DENIED` line for the id it actually saw. |
 | TCP bridge doesn't start | The bind address is in use. Free it, set `CODEC_TCP_PORT` to something else, and run `/start`. |
-| `/agent` fails | Check the API key and the installed executable at `CODEC_CLAUDE_BIN` (default `$HOME/.local/bin/claude`); restart after correcting its path. |
+| `/agent` fails | Check that Claude Code is logged in (`claude /login`) or an API key is set, and the installed executable at `CODEC_CLAUDE_BIN` (default `$HOME/.local/bin/claude`); restart after correcting its path. |
 | `/version` shows `nogit` | Built outside a git repository. Normal for a source tarball. |
 
 Enable detailed logging with `RUST_LOG=debug`.

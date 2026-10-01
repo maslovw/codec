@@ -152,15 +152,17 @@ shape above with one deliberate difference: an invalid value disables `/agent` i
 target, but retain and launch through the configured path so Claude auto-updates work.
 Invalid configuration disables `/agent`; there is no project-package or PATH fallback.
 Keep executable selection independent of `/cd` and preserve direct argument passing.
-`claude_command` uses `kill_on_drop(true)` so timeout/cancellation kills the direct child.
-This does not provide process-tree termination for descendants.
+`claude_command` makes Claude a process group leader and `handle_claude_request` runs it through
+`run_with_group_kill`, so a timeout kills Claude and every tool it started. The API key is
+optional: with none, `ANTHROPIC_API_KEY` is not set and Claude Code uses its own login; a key,
+when present, takes precedence.
 
 `CODEC_SHELL_INIT` follows the standard startup-config shape (`parse_shell_init` /
 `init_shell_init` / `shell_init()`; an invalid value aborts startup). `shell_command` passes the
 path to zsh as an environment variable and sources it from there; never splice it into the
 script text. A file that vanishes after startup fails the command with exit 126.
 `/cmd`/`/shell` commands run as their own process group (`process_group(0)`), and
-`run_shell_command` holds a `ProcessGroupKill` guard that `killpg`s the group if the wait is
+`run_with_group_kill` holds a `ProcessGroupKill` guard that `killpg`s the group if the wait is
 dropped (timeout or cancellation). It is disarmed on normal exit so deliberate background jobs
 survive. Use this pair rather than `cmd.output()` for anything that runs user commands.
 

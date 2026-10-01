@@ -607,7 +607,7 @@ enum Command {
     Cmdtimeout { seconds: String },
     #[command(description = "Send request to Claude AI")]
     Agent { request: String },
-    #[command(description = "Set Claude API key (your message is deleted immediately)")]
+    #[command(description = "Set Claude API key, optional if Claude Code is logged in (message is deleted immediately)")]
     Agentkey { api_key: String },
     #[command(description = "Download file from filesystem")]
     Download { file_path: String },
@@ -970,7 +970,7 @@ fn command_shell() -> (&'static str, &'static str) {
 /// an environment the user did not expect; the message lands in the reported STDERR.
 ///
 /// The shell leads its own process group so a timeout can kill everything the command started,
-/// not just the shell; see [`run_shell_command`].
+/// not just the shell; see [`run_with_group_kill`].
 fn shell_command(command: &str, working_dir: &Path, init: Option<&Path>) -> TokioCommand {
     let (shell, shell_flag) = command_shell();
     let mut cmd = TokioCommand::new(shell);
@@ -1022,9 +1022,10 @@ impl Drop for ProcessGroupKill {
     }
 }
 
-/// Run a command from [`shell_command`], killing its process group on timeout or cancellation.
-/// A `timeout_secs` of 0 waits indefinitely.
-async fn run_shell_command(mut cmd: TokioCommand, timeout_secs: u64) -> Result<std::process::Output> {
+/// Run a command built by [`shell_command`] or [`claude_command`] (both make it a process group
+/// leader), killing the whole group on timeout or cancellation. A `timeout_secs` of 0 waits
+/// indefinitely.
+async fn run_with_group_kill(mut cmd: TokioCommand, timeout_secs: u64) -> Result<std::process::Output> {
     let child = cmd.spawn()?;
     let group = ProcessGroupKill(child.id().map(|id| id as libc::pid_t));
     let output = if timeout_secs == 0 {
@@ -1064,7 +1065,7 @@ async fn execute_command_sync(
     let processed_command = process_multiline_command(command).await;
 
     let cmd = shell_command(&processed_command, working_dir, shell_init());
-    let output = run_shell_command(cmd, timeout_secs).await?;
+    let output = run_with_group_kill(cmd, timeout_secs).await?;
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -1270,16 +1271,27 @@ async fn handle_tcp_client<F, Fut>(
 /// Build the `/agent` invocation. Arguments are passed directly, never through a shell, so the
 /// request text cannot inject commands.
 ///
-/// `kill_on_drop` makes a timeout (which drops the output future) kill the Claude process
-/// instead of leaving it running with permissions disabled. Only the direct child is killed;
-/// processes it started are not.
-fn claude_command(binary: &Path, request: &str, api_key: &str, working_dir: &Path) -> TokioCommand {
+/// With no `api_key`, Claude Code authenticates however it is already set up — typically the
+/// account login from `claude /login`. A key, when given, takes precedence over that login.
+///
+/// Claude leads its own process group so a timeout kills the tools it started (with
+/// permissions disabled) along with it; see [`run_with_group_kill`]. `kill_on_drop` is the
+/// fallback for the direct child if the command is ever run some other way.
+fn claude_command(
+    binary: &Path,
+    request: &str,
+    api_key: Option<&str>,
+    working_dir: &Path,
+) -> TokioCommand {
     let mut cmd = TokioCommand::new(binary);
     cmd.arg("-p")
         .arg("--dangerously-skip-permissions")
         .arg(request)
-        .current_dir(working_dir)
-        .env("ANTHROPIC_API_KEY", api_key)
+        .current_dir(working_dir);
+    if let Some(key) = api_key {
+        cmd.env("ANTHROPIC_API_KEY", key);
+    }
+    cmd.process_group(0)
         .kill_on_drop(true)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -1289,22 +1301,14 @@ fn claude_command(binary: &Path, request: &str, api_key: &str, working_dir: &Pat
 async fn handle_claude_request(
     binary: PathBuf,
     request: String,
-    api_key: String,
+    api_key: Option<String>,
     working_dir: PathBuf,
     timeout_secs: u64,
     bot: Bot,
     chat_id: ChatId,
 ) {
-    let mut cmd = claude_command(&binary, &request, &api_key, &working_dir);
-
-    let result = if timeout_secs == 0 {
-        cmd.output().await
-    } else {
-        timeout(Duration::from_secs(timeout_secs), cmd.output())
-            .await
-            .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "Command timed out"))
-            .and_then(|res| res)
-    };
+    let cmd = claude_command(&binary, &request, api_key.as_deref(), &working_dir);
+    let result = run_with_group_kill(cmd, timeout_secs).await;
 
     let (status_emoji, output) = match result {
         Ok(output) => {
@@ -1384,7 +1388,8 @@ Multiline commands: Use newlines to separate commands, they will be joined with 
 
 Claude AI Integration:
 Executable: CODEC_CLAUDE_BIN, default ~/.local/bin/claude; install and restart if unavailable.
-1. Set API key: /agentkey sk-ant-api03-xxxxx
+1. Auth: uses Claude Code's own login (claude /login), or an API key if one is set
+   with /agentkey sk-ant-api03-xxxxx (a key takes precedence)
 2. Send request: /agent Create a Python script that reads a file
 "#
             .replace("{TCP_LIMITS}", &tcp_limits);
@@ -1630,24 +1635,18 @@ Executable: CODEC_CLAUDE_BIN, default ~/.local/bin/claude; install and restart i
                 key_guard.clone()
             };
 
+            // No key is not an error: Claude Code falls back to its own login. If it has none,
+            // its error comes back in the response like any other failure.
             let api_key = match api_key {
-                Some(key) => key,
-                None => match load_claude_api_key().await {
-                    Some(key) => key,
-                    None => {
-                        bot.send_message(
-                            msg.chat.id,
-                            "❌ No Claude API key set\\. Use `/agentkey <api_key>` first\\.",
-                        )
-                        .parse_mode(ParseMode::MarkdownV2)
-                        .await?;
-                        return Ok(());
-                    }
-                },
+                Some(key) => Some(key),
+                None => load_claude_api_key().await,
             };
+            let auth = if api_key.is_some() { "API key" } else { "Claude Code login" };
 
-            let processing_msg =
-                format!("🤖 Processing request with Claude\n\n📝 Request: `{}`", request);
+            let processing_msg = format!(
+                "🤖 Processing request with Claude ({})\n\n📝 Request: `{}`",
+                auth, request
+            );
             bot.send_message(msg.chat.id, escape_markdownv2(&processing_msg))
                 .parse_mode(ParseMode::MarkdownV2)
                 .await?;
@@ -2089,7 +2088,7 @@ mod tests {
         );
         let binary = resolve_claude_bin(Some(&trusted), None).unwrap();
         let prompt = "literal $(touch should-not-exist); `echo bad`";
-        let result = claude_command(&binary, prompt, "dummy-key", &project)
+        let result = claude_command(&binary, prompt, Some("dummy-key"), &project)
             .env("PATH", &project)
             .output()
             .await
@@ -2116,13 +2115,13 @@ mod tests {
         executable(&new, "#!/bin/sh\nprintf 'version2'\n");
         std::os::unix::fs::symlink(&old, &link).unwrap();
         let binary = resolve_claude_bin(Some(&link), None).unwrap();
-        let before = claude_command(&binary, "prompt", "dummy", root.path()).output().await.unwrap();
+        let before = claude_command(&binary, "prompt", Some("dummy"), root.path()).output().await.unwrap();
         assert_eq!(before.stdout, b"version1");
         let replacement = root.path().join("replacement");
         std::os::unix::fs::symlink(&new, &replacement).unwrap();
         std::fs::rename(&replacement, &link).unwrap();
         std::fs::remove_file(&old).unwrap();
-        let after = claude_command(&binary, "prompt", "dummy", root.path()).output().await
+        let after = claude_command(&binary, "prompt", Some("dummy"), root.path()).output().await
             .expect("installation symlink must survive removal of the previous version");
         assert!(after.status.success());
         assert_eq!(after.stdout, b"version2");
@@ -2135,7 +2134,7 @@ mod tests {
         let pid_file = root.path().join("pid");
         // exec keeps the sleeper in the direct child's PID; no descendant is left.
         executable(&binary, "#!/bin/sh\nprintf '%s' \"$$\" > \"$TEST_PID_FILE\"\nexec /bin/sleep 30\n");
-        let mut command = claude_command(&binary, "prompt", "dummy", root.path());
+        let mut command = claude_command(&binary, "prompt", Some("dummy"), root.path());
         command.env("TEST_PID_FILE", &pid_file);
         let mut output = Box::pin(command.output());
         let ready = async {
@@ -2163,6 +2162,53 @@ mod tests {
             let _ = std::process::Command::new("/bin/kill").args(["-KILL", &pid.to_string()]).status();
         }
         assert!(stopped, "dropping a timed-out agent output future must kill its child");
+    }
+
+    #[tokio::test]
+    async fn test_agent_without_key_leaves_auth_to_claude_login() {
+        let root = tempfile::tempdir().unwrap();
+        let binary = root.path().join("claude");
+        executable(&binary, "#!/bin/sh\nprintf '%s' \"${ANTHROPIC_API_KEY-unset}\"\n");
+        let output = claude_command(&binary, "prompt", None, root.path())
+            .env_remove("ANTHROPIC_API_KEY")
+            .output()
+            .await
+            .unwrap();
+        assert_eq!(output.stdout, b"unset");
+    }
+
+    #[tokio::test]
+    async fn regression_agent_timeout_kills_whole_process_group() {
+        let root = tempfile::tempdir().unwrap();
+        let binary = root.path().join("claude");
+        // Stands in for a tool Claude launched: a grandchild of the bot that outlives a
+        // direct-child-only kill and would create `ran` after the timeout.
+        executable(
+            &binary,
+            "#!/bin/sh\n(sleep 3; touch ran) & echo $! > pid\nwait\n",
+        );
+        let cmd = claude_command(&binary, "prompt", None, root.path());
+        let err = run_with_group_kill(cmd, 1).await.unwrap_err();
+        assert!(err.to_string().contains("timed out"), "{:#}", err);
+        let pid: u32 = std::fs::read_to_string(root.path().join("pid"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let mut stopped = false;
+        for _ in 0..50 {
+            if !process_alive(pid) {
+                stopped = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        if !stopped {
+            unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+        }
+        assert!(stopped, "a timed-out agent must not leave its tools running");
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert!(!root.path().join("ran").exists());
     }
 
     #[test]
@@ -2761,7 +2807,7 @@ mod tests {
             root.path(),
             None,
         );
-        let err = run_shell_command(cmd, 1).await.unwrap_err();
+        let err = run_with_group_kill(cmd, 1).await.unwrap_err();
         assert!(err.to_string().contains("timed out"), "{:#}", err);
         let pid: u32 = std::fs::read_to_string(root.path().join("pid"))
             .unwrap()
@@ -2789,7 +2835,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         // Output is redirected so the job does not hold the pipes open past the shell's exit.
         let cmd = shell_command("sleep 5 >/dev/null 2>&1 & echo $!", root.path(), None);
-        let output = run_shell_command(cmd, 5).await.unwrap();
+        let output = run_with_group_kill(cmd, 5).await.unwrap();
         let pid: u32 = String::from_utf8_lossy(&output.stdout).trim().parse().unwrap();
         tokio::time::sleep(Duration::from_millis(200)).await;
         let alive = process_alive(pid);
