@@ -153,7 +153,7 @@ target, but retain and launch through the configured path so Claude auto-updates
 Invalid configuration disables `/agent`; there is no project-package or PATH fallback.
 Keep executable selection independent of `/cd` and preserve direct argument passing.
 `claude_command` makes Claude a process group leader and `handle_claude_request` runs it through
-`run_with_group_kill`, so a timeout kills Claude and every tool it started. The API key is
+`run_with_tree_kill`, so a timeout kills Claude and every tool it started. The API key is
 optional: with none, `ANTHROPIC_API_KEY` is not set and Claude Code uses its own login; a key,
 when present, takes precedence.
 
@@ -161,10 +161,14 @@ when present, takes precedence.
 `init_shell_init` / `shell_init()`; an invalid value aborts startup). `shell_command` passes the
 path to zsh as an environment variable and sources it from there; never splice it into the
 script text. A file that vanishes after startup fails the command with exit 126.
-`/cmd`/`/shell` commands run as their own process group (`process_group(0)`), and
-`run_with_group_kill` holds a `ProcessGroupKill` guard that `killpg`s the group if the wait is
-dropped (timeout or cancellation). It is disarmed on normal exit so deliberate background jobs
-survive. Use this pair rather than `cmd.output()` for anything that runs user commands.
+`/cmd`/`/shell` and `/agent` commands lead their own process group (`process_group(0)`) and run
+through `run_with_tree_kill`, whose `ProcessTreeKill` guard, on timeout or cancellation, walks
+the process tree (via `ps`), SIGSTOPs then SIGKILLs every descendant, and `killpg`s the group.
+A group kill alone is not enough: Claude Code starts each Bash tool call in a new session. The
+tree can only be walked while the root is alive (orphans are reparented to init), so the guard
+must drop before the child handle — keep its declaration after the pinned `wait` future. It is
+disarmed on normal exit so deliberate background jobs survive. Use this rather than
+`cmd.output()` for anything that runs user commands.
 
 Both TCP startup paths share the same bridge runner. Acquire one of 32 permits before
 spawning a handler; close excess sockets immediately. Reads and Telegram sends each have

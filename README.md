@@ -235,8 +235,9 @@ configured installation path so automatic updates work. If validation fails, `/a
 disabled with an actionable error.
 Install Claude Code or correct the path, then restart the bot. Protect the executable and
 its parent directories from modification by untrusted users. Project packages and `PATH`
-are never used to select the Claude executable. Claude runs in its own process group, so a
-timed-out request kills Claude and every tool it started.
+are never used to select the Claude executable. A timed-out request kills Claude and every
+process it started, including tool commands Claude runs in their own session. (A process that
+deliberately daemonizes itself can still escape; the same applies to `/cmd` and `/shell`.)
 
 > **`--dangerously-skip-permissions` is passed.** Claude Code runs with its permission prompts
 > disabled, so `/agent` can read, write, and execute anything the bot's user can, with no

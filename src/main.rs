@@ -970,7 +970,7 @@ fn command_shell() -> (&'static str, &'static str) {
 /// an environment the user did not expect; the message lands in the reported STDERR.
 ///
 /// The shell leads its own process group so a timeout can kill everything the command started,
-/// not just the shell; see [`run_with_group_kill`].
+/// not just the shell; see [`run_with_tree_kill`].
 fn shell_command(command: &str, working_dir: &Path, init: Option<&Path>) -> TokioCommand {
     let (shell, shell_flag) = command_shell();
     let mut cmd = TokioCommand::new(shell);
@@ -997,45 +997,128 @@ fn shell_command(command: &str, working_dir: &Path, init: Option<&Path>) -> Toki
     cmd
 }
 
-/// Kills a command's whole process group if dropped while armed.
+/// Kills a command and everything it started if dropped while armed.
 ///
-/// `kill_on_drop` alone signals only the shell: `sleep 60; touch x` would leave `sleep` running
-/// and `x` created after the user was told the command timed out.
-struct ProcessGroupKill(Option<libc::pid_t>);
+/// `kill_on_drop` alone signals only the direct child: `sleep 60; touch x` would leave `sleep`
+/// running and `x` created after the user was told the command timed out. Killing the process
+/// group is not enough either: Claude Code starts each Bash tool call in a new session, outside
+/// its group. So the guard walks the process tree from the root, which must still be alive for
+/// its descendants to be found — once it dies they are reparented to init and lost. That is why
+/// [`run_with_tree_kill`] drops this guard before the child handle.
+///
+/// Best effort: a process that daemonizes itself (double fork plus setsid) escapes both the
+/// tree and the group.
+struct ProcessTreeKill(Option<libc::pid_t>);
 
-impl ProcessGroupKill {
+impl ProcessTreeKill {
     /// The command finished on its own; leave anything it backgrounded on purpose alone.
     fn disarm(mut self) {
         self.0 = None;
     }
 }
 
-impl Drop for ProcessGroupKill {
+impl Drop for ProcessTreeKill {
     fn drop(&mut self) {
-        if let Some(pgid) = self.0 {
-            // SAFETY: plain syscall. The group leader has not been reaped by us yet, so its id
-            // cannot have been reused for an unrelated group.
-            unsafe {
-                libc::killpg(pgid, libc::SIGKILL);
-            }
+        if let Some(root) = self.0 {
+            kill_process_tree(root);
         }
     }
 }
 
+/// Parse `ps -A -o pid= -o ppid=` output into (pid, ppid) pairs, skipping malformed lines.
+fn parse_process_table(ps_output: &str) -> Vec<(libc::pid_t, libc::pid_t)> {
+    ps_output
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            let pid = fields.next()?.parse().ok()?;
+            let ppid = fields.next()?.parse().ok()?;
+            Some((pid, ppid))
+        })
+        .collect()
+}
+
+/// All transitive descendants of `root` in a (pid, ppid) table, not including `root`.
+fn descendants(table: &[(libc::pid_t, libc::pid_t)], root: libc::pid_t) -> Vec<libc::pid_t> {
+    let mut found = Vec::new();
+    let mut frontier = vec![root];
+    while let Some(parent) = frontier.pop() {
+        for &(pid, ppid) in table {
+            if ppid == parent && pid != root && !found.contains(&pid) {
+                found.push(pid);
+                frontier.push(pid);
+            }
+        }
+    }
+    found
+}
+
+/// SIGKILL `root`, its descendants, and its process group.
+///
+/// Everything found is SIGSTOPped first and the tree re-read, so a process forked between the
+/// snapshot and the kill is still caught. `ps` is used rather than per-OS process APIs; this
+/// runs only on the timeout path, so its cost does not matter.
+fn kill_process_tree(root: libc::pid_t) {
+    let mut seen = vec![root];
+    for _ in 0..3 {
+        let table = match std::process::Command::new("ps")
+            .args(["-A", "-o", "pid=", "-o", "ppid="])
+            .output()
+        {
+            Ok(out) => parse_process_table(&String::from_utf8_lossy(&out.stdout)),
+            Err(e) => {
+                error!("Cannot list processes to kill timed-out command tree: {}", e);
+                break;
+            }
+        };
+        let fresh: Vec<_> = descendants(&table, root)
+            .into_iter()
+            .filter(|pid| !seen.contains(pid))
+            .collect();
+        if fresh.is_empty() {
+            break;
+        }
+        for &pid in &fresh {
+            // SAFETY: plain syscall on a pid observed as a live descendant a moment ago.
+            unsafe { libc::kill(pid, libc::SIGSTOP) };
+        }
+        seen.extend(fresh);
+    }
+    // SAFETY: plain syscalls. `root` is our unreaped child, so neither its pid nor its group id
+    // can have been reused.
+    unsafe {
+        libc::kill(root, libc::SIGSTOP);
+        for &pid in &seen {
+            libc::kill(pid, libc::SIGKILL);
+        }
+        // Group members that were already orphaned (and so missing from the tree).
+        libc::killpg(root, libc::SIGKILL);
+    }
+}
+
 /// Run a command built by [`shell_command`] or [`claude_command`] (both make it a process group
-/// leader), killing the whole group on timeout or cancellation. A `timeout_secs` of 0 waits
-/// indefinitely.
-async fn run_with_group_kill(mut cmd: TokioCommand, timeout_secs: u64) -> Result<std::process::Output> {
+/// leader), killing it and everything it started on timeout or cancellation. A `timeout_secs`
+/// of 0 waits indefinitely.
+async fn run_with_tree_kill(mut cmd: TokioCommand, timeout_secs: u64) -> Result<std::process::Output> {
     let child = cmd.spawn()?;
-    let group = ProcessGroupKill(child.id().map(|id| id as libc::pid_t));
+    let pid = child.id().map(|id| id as libc::pid_t);
+    let wait = child.wait_with_output();
+    tokio::pin!(wait);
+    // Declared after `wait`, so on cancellation it drops first and walks the tree while the
+    // root is still alive; `kill_on_drop` on the root then fires harmlessly.
+    let tree = ProcessTreeKill(pid);
     let output = if timeout_secs == 0 {
-        child.wait_with_output().await?
+        wait.await?
     } else {
-        timeout(Duration::from_secs(timeout_secs), child.wait_with_output())
-            .await
-            .context("Command timed out")??
+        match timeout(Duration::from_secs(timeout_secs), &mut wait).await {
+            Ok(output) => output?,
+            Err(_) => {
+                drop(tree);
+                anyhow::bail!("Command timed out");
+            }
+        }
     };
-    group.disarm();
+    tree.disarm();
     Ok(output)
 }
 
@@ -1065,7 +1148,7 @@ async fn execute_command_sync(
     let processed_command = process_multiline_command(command).await;
 
     let cmd = shell_command(&processed_command, working_dir, shell_init());
-    let output = run_with_group_kill(cmd, timeout_secs).await?;
+    let output = run_with_tree_kill(cmd, timeout_secs).await?;
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -1275,7 +1358,7 @@ async fn handle_tcp_client<F, Fut>(
 /// account login from `claude /login`. A key, when given, takes precedence over that login.
 ///
 /// Claude leads its own process group so a timeout kills the tools it started (with
-/// permissions disabled) along with it; see [`run_with_group_kill`]. `kill_on_drop` is the
+/// permissions disabled) along with it; see [`run_with_tree_kill`]. `kill_on_drop` is the
 /// fallback for the direct child if the command is ever run some other way.
 fn claude_command(
     binary: &Path,
@@ -1308,7 +1391,7 @@ async fn handle_claude_request(
     chat_id: ChatId,
 ) {
     let cmd = claude_command(&binary, &request, api_key.as_deref(), &working_dir);
-    let result = run_with_group_kill(cmd, timeout_secs).await;
+    let result = run_with_tree_kill(cmd, timeout_secs).await;
 
     let (status_emoji, output) = match result {
         Ok(output) => {
@@ -2188,7 +2271,7 @@ mod tests {
             "#!/bin/sh\n(sleep 3; touch ran) & echo $! > pid\nwait\n",
         );
         let cmd = claude_command(&binary, "prompt", None, root.path());
-        let err = run_with_group_kill(cmd, 1).await.unwrap_err();
+        let err = run_with_tree_kill(cmd, 1).await.unwrap_err();
         assert!(err.to_string().contains("timed out"), "{:#}", err);
         let pid: u32 = std::fs::read_to_string(root.path().join("pid"))
             .unwrap()
@@ -2792,6 +2875,52 @@ mod tests {
         assert_eq!(String::from_utf8_lossy(&without.stdout), "");
     }
 
+    #[test]
+    fn test_descendants_walks_the_whole_tree() {
+        let table = parse_process_table(
+            "  1     0\n 100     1\n 101   100\n 102   101\n 103   100\n 200     1\n garbage\n 104\n",
+        );
+        let mut found = descendants(&table, 100);
+        found.sort();
+        assert_eq!(found, vec![101, 102, 103]);
+        assert!(descendants(&table, 102).is_empty());
+    }
+
+    #[tokio::test]
+    async fn regression_agent_timeout_kills_tools_in_their_own_session() {
+        let root = tempfile::tempdir().unwrap();
+        let binary = root.path().join("claude");
+        // Claude Code runs each Bash tool call in a new session, which a process-group kill
+        // misses. The stand-in does the same with a shell running under setsid via perl.
+        executable(
+            &binary,
+            "#!/bin/sh\nperl -e 'use POSIX; POSIX::setsid(); exec @ARGV' \
+             sh -c 'echo $$ > pid; sleep 3; touch ran' &\nwait\n",
+        );
+        let cmd = claude_command(&binary, "prompt", None, root.path());
+        let err = run_with_tree_kill(cmd, 1).await.unwrap_err();
+        assert!(err.to_string().contains("timed out"), "{:#}", err);
+        let pid: u32 = std::fs::read_to_string(root.path().join("pid"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let mut stopped = false;
+        for _ in 0..50 {
+            if !process_alive(pid) {
+                stopped = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        if !stopped {
+            unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+        }
+        assert!(stopped, "a tool in its own session must still be killed on timeout");
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert!(!root.path().join("ran").exists());
+    }
+
     fn process_alive(pid: u32) -> bool {
         // kill(pid, 0) probes existence without sending a signal.
         unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
@@ -2807,7 +2936,7 @@ mod tests {
             root.path(),
             None,
         );
-        let err = run_with_group_kill(cmd, 1).await.unwrap_err();
+        let err = run_with_tree_kill(cmd, 1).await.unwrap_err();
         assert!(err.to_string().contains("timed out"), "{:#}", err);
         let pid: u32 = std::fs::read_to_string(root.path().join("pid"))
             .unwrap()
@@ -2835,7 +2964,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         // Output is redirected so the job does not hold the pipes open past the shell's exit.
         let cmd = shell_command("sleep 5 >/dev/null 2>&1 & echo $!", root.path(), None);
-        let output = run_with_group_kill(cmd, 5).await.unwrap();
+        let output = run_with_tree_kill(cmd, 5).await.unwrap();
         let pid: u32 = String::from_utf8_lossy(&output.stdout).trim().parse().unwrap();
         tokio::time::sleep(Duration::from_millis(200)).await;
         let alive = process_alive(pid);
