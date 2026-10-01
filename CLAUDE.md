@@ -159,6 +159,10 @@ This does not provide process-tree termination for descendants.
 `init_shell_init` / `shell_init()`; an invalid value aborts startup). `shell_command` passes the
 path to zsh as an environment variable and sources it from there; never splice it into the
 script text. A file that vanishes after startup fails the command with exit 126.
+`/cmd`/`/shell` commands run as their own process group (`process_group(0)`), and
+`run_shell_command` holds a `ProcessGroupKill` guard that `killpg`s the group if the wait is
+dropped (timeout or cancellation). It is disarmed on normal exit so deliberate background jobs
+survive. Use this pair rather than `cmd.output()` for anything that runs user commands.
 
 Both TCP startup paths share the same bridge runner. Acquire one of 32 permits before
 spawning a handler; close excess sockets immediately. Reads and Telegram sends each have

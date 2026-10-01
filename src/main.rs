@@ -968,6 +968,9 @@ fn command_shell() -> (&'static str, &'static str) {
 ///
 /// A missing or unreadable init file fails the command with exit 126 rather than running it in
 /// an environment the user did not expect; the message lands in the reported STDERR.
+///
+/// The shell leads its own process group so a timeout can kill everything the command started,
+/// not just the shell; see [`run_shell_command`].
 fn shell_command(command: &str, working_dir: &Path, init: Option<&Path>) -> TokioCommand {
     let (shell, shell_flag) = command_shell();
     let mut cmd = TokioCommand::new(shell);
@@ -987,9 +990,52 @@ fn shell_command(command: &str, working_dir: &Path, init: Option<&Path>) -> Toki
         }
     }
     cmd.current_dir(working_dir)
+        .process_group(0)
+        .kill_on_drop(true)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     cmd
+}
+
+/// Kills a command's whole process group if dropped while armed.
+///
+/// `kill_on_drop` alone signals only the shell: `sleep 60; touch x` would leave `sleep` running
+/// and `x` created after the user was told the command timed out.
+struct ProcessGroupKill(Option<libc::pid_t>);
+
+impl ProcessGroupKill {
+    /// The command finished on its own; leave anything it backgrounded on purpose alone.
+    fn disarm(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for ProcessGroupKill {
+    fn drop(&mut self) {
+        if let Some(pgid) = self.0 {
+            // SAFETY: plain syscall. The group leader has not been reaped by us yet, so its id
+            // cannot have been reused for an unrelated group.
+            unsafe {
+                libc::killpg(pgid, libc::SIGKILL);
+            }
+        }
+    }
+}
+
+/// Run a command from [`shell_command`], killing its process group on timeout or cancellation.
+/// A `timeout_secs` of 0 waits indefinitely.
+async fn run_shell_command(mut cmd: TokioCommand, timeout_secs: u64) -> Result<std::process::Output> {
+    let child = cmd.spawn()?;
+    let group = ProcessGroupKill(child.id().map(|id| id as libc::pid_t));
+    let output = if timeout_secs == 0 {
+        child.wait_with_output().await?
+    } else {
+        timeout(Duration::from_secs(timeout_secs), child.wait_with_output())
+            .await
+            .context("Command timed out")??
+    };
+    group.disarm();
+    Ok(output)
 }
 
 async fn process_multiline_command(command: &str) -> String {
@@ -1017,15 +1063,8 @@ async fn execute_command_sync(
     // Process multiline commands
     let processed_command = process_multiline_command(command).await;
 
-    let mut cmd = shell_command(&processed_command, working_dir, shell_init());
-
-    let output = if timeout_secs == 0 {
-        cmd.output().await?
-    } else {
-        timeout(Duration::from_secs(timeout_secs), cmd.output())
-            .await
-            .context("Command timed out")??
-    };
+    let cmd = shell_command(&processed_command, working_dir, shell_init());
+    let output = run_shell_command(cmd, timeout_secs).await?;
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -1513,7 +1552,7 @@ Executable: CODEC_CLAUDE_BIN, default ~/.local/bin/claude; install and restart i
                     msg.chat.id,
                     format!(
                         "⏱️ Current shell command timeout: {}\n\nUsage: /cmdtimeout <seconds> (0 = no timeout)",
-                        escape_markdownv2(&display)
+                        display
                     ),
                 )
                 .await?;
@@ -1636,7 +1675,7 @@ Executable: CODEC_CLAUDE_BIN, default ~/.local/bin/claude; install and restart i
                             "❌ File too large: {:.1}MB (max: 50MB)",
                             metadata.len() as f64 / 1024.0 / 1024.0
                         );
-                        bot.send_message(msg.chat.id, escape_markdownv2(&error_msg)).await?;
+                        bot.send_message(msg.chat.id, error_msg).await?;
                         return Ok(());
                     }
 
@@ -1687,7 +1726,7 @@ Executable: CODEC_CLAUDE_BIN, default ~/.local/bin/claude; install and restart i
                     Ok(listener) => {
                         let bot_clone = bot.clone();
                         tokio::spawn(run_tcp_server(listener, bot_clone));
-                        bot.send_message(msg.chat.id, escape_markdownv2("TCP server started."))
+                        bot.send_message(msg.chat.id, "TCP server started.")
                             .await?;
                     }
                     Err(e) => {
@@ -1696,7 +1735,7 @@ Executable: CODEC_CLAUDE_BIN, default ~/.local/bin/claude; install and restart i
                         error!("Failed to start TCP server: {}", e);
                         bot.send_message(
                             msg.chat.id,
-                            escape_markdownv2(&format!("❌ Failed to start TCP server: {}", e)),
+                            format!("❌ Failed to start TCP server: {}", e),
                         )
                         .await?;
                     }
@@ -1704,10 +1743,7 @@ Executable: CODEC_CLAUDE_BIN, default ~/.local/bin/claude; install and restart i
                 Err(_) => {
                     bot.send_message(
                         msg.chat.id,
-                        escape_markdownv2(&format!(
-                            "TCP server already running on {}.",
-                            tcp_bind()
-                        )),
+                        format!("TCP server already running on {}.", tcp_bind()),
                     )
                     .await?;
                 }
@@ -1793,7 +1829,7 @@ Executable: CODEC_CLAUDE_BIN, default ~/.local/bin/claude; install and restart i
             }
         }
         Command::Exit => {
-            bot.send_message(msg.chat.id, escape_markdownv2("👋 Goodbye!")).await?;
+            bot.send_message(msg.chat.id, "👋 Goodbye!").await?;
             std::process::exit(0);
         }
     }
@@ -1969,7 +2005,7 @@ async fn main() -> Result<()> {
 
     // Send startup message
     if let Err(e) = bot
-        .send_message(target_user_id(), escape_markdownv2("I'm ready to work!"))
+        .send_message(target_user_id(), "I'm ready to work!")
         .await
     {
         error!("Failed to send startup message: {}", e);
@@ -2708,6 +2744,57 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(String::from_utf8_lossy(&without.stdout), "");
+    }
+
+    fn process_alive(pid: u32) -> bool {
+        // kill(pid, 0) probes existence without sending a signal.
+        unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
+    }
+
+    #[tokio::test]
+    async fn regression_shell_timeout_kills_whole_process_group() {
+        let root = tempfile::tempdir().unwrap();
+        // The backgrounded subshell is a grandchild of the bot: killing only zsh would leave it
+        // running, and it would create `ran` after the timeout was reported.
+        let cmd = shell_command(
+            "(sleep 3; touch ran) & echo $! > pid; wait",
+            root.path(),
+            None,
+        );
+        let err = run_shell_command(cmd, 1).await.unwrap_err();
+        assert!(err.to_string().contains("timed out"), "{:#}", err);
+        let pid: u32 = std::fs::read_to_string(root.path().join("pid"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let mut stopped = false;
+        for _ in 0..50 {
+            if !process_alive(pid) {
+                stopped = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        if !stopped {
+            unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+        }
+        assert!(stopped, "a timed-out command must not leave its descendants running");
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert!(!root.path().join("ran").exists());
+    }
+
+    #[tokio::test]
+    async fn test_shell_command_completion_keeps_intentional_background_jobs() {
+        let root = tempfile::tempdir().unwrap();
+        // Output is redirected so the job does not hold the pipes open past the shell's exit.
+        let cmd = shell_command("sleep 5 >/dev/null 2>&1 & echo $!", root.path(), None);
+        let output = run_shell_command(cmd, 5).await.unwrap();
+        let pid: u32 = String::from_utf8_lossy(&output.stdout).trim().parse().unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let alive = process_alive(pid);
+        unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+        assert!(alive, "a command that finished normally must not have its group killed");
     }
 
     #[tokio::test]
