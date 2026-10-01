@@ -28,7 +28,7 @@ machine it runs on: run commands, move files in and out, and drive Claude Code, 
 - Rust (latest stable)
 - A Telegram bot token — create one via [@BotFather](https://t.me/BotFather)
 - Your numeric Telegram user id (see [Finding your user id](#finding-your-user-id))
-- *Optional, for `/agent`:* Node.js with `npx` available, plus a Claude API key
+- *Optional, for `/agent`:* an installed Claude Code executable, plus a Claude API key
 - *Optional:* a working system keyring; without one, credentials come from the environment
 
 ## Install
@@ -62,10 +62,13 @@ sourced into the environment as above, or the variables set some other way. `.en
 | `CODEC_UPLOAD_DIR` | no | Where uploaded files are written. Defaults to the platform local data directory. |
 | `CODEC_TCP_ADDR` | no | IP the TCP bridge binds to. Default `127.0.0.1`. |
 | `CODEC_TCP_PORT` | no | Port the TCP bridge binds to. Default `8888`. |
+| `CODEC_CLAUDE_BIN` | no | Absolute Claude executable path. Default `$HOME/.local/bin/claude`. Invalid values disable `/agent` only (see below). |
 | `RUST_LOG` | no | Log level. Use `info` to see access denials and startup detail. |
 
 Invalid values for any of these abort startup with a message naming the offending variable,
-rather than falling back to a default.
+rather than falling back to a default. The one exception is `CODEC_CLAUDE_BIN`: an invalid
+value logs a warning and disables `/agent`, leaving the rest of the bot running, and `/agent`
+then replies with the reason.
 
 ### Authorized user
 
@@ -199,7 +202,16 @@ message says the reboot was "requested" rather than promising one.
 1. Set the key: `/agentkey sk-ant-api03-xxxxx` (or via keyring, above)
 2. Send a prompt: `/agent Create a Python script that reads a file`
 
-The bot shells out to `npx @anthropic-ai/claude-code`, running in the current working directory.
+The bot runs the installed Claude Code executable in the current working directory.
+`CODEC_CLAUDE_BIN` defaults to `$HOME/.local/bin/claude`; overrides must be absolute paths
+with no shell expansion. The bot validates the symlink target as a regular executable at
+startup, including that the bot's own user may execute it, then launches through the
+configured installation path so automatic updates work. If validation fails, `/agent` is
+disabled with an actionable error.
+Install Claude Code or correct the path, then restart the bot. Protect the executable and
+its parent directories from modification by untrusted users. Project packages and `PATH`
+are never used to select the Claude executable. A timed-out request kills the direct Claude
+process; this does not guarantee termination of subprocesses Claude started.
 
 > **`--dangerously-skip-permissions` is passed.** Claude Code runs with its permission prompts
 > disabled, so `/agent` can read, write, and execute anything the bot's user can, with no
@@ -215,6 +227,12 @@ was cleaned up. Storing the key in the keyring out of band avoids the exposure e
 the better option where available.
 
 ## TCP bridge
+
+The bridge accepts at most 32 active connections and immediately closes excess connections.
+A client is closed after 30 seconds without input, or if forwarding one message takes more
+than 30 seconds. Successful reads reset the idle deadline; persistent clients must reconnect
+after being idle. Both kinds of close are logged. Accept errors trigger a 250 ms delay before
+retrying.
 
 A listener forwards whatever is written to it into your Telegram chat — useful for piping
 notifications from other local processes. It starts automatically, and `/start` restarts it if
@@ -404,7 +422,7 @@ network, no clock, and no process environment.
 | `Failed to get Telegram bot token from keyring` | Set `TELEGRAM_BOT_TOKEN`, or store the token in the keyring and unlock it. |
 | Bot ignores you entirely | Your user id doesn't match `CODEC_TARGET_USER_ID`. Run with `RUST_LOG=info` and check the `DENIED` line for the id it actually saw. |
 | TCP bridge doesn't start | The bind address is in use. Free it, set `CODEC_TCP_PORT` to something else, and run `/start`. |
-| `/agent` fails | Check that `npx` is on `PATH` and the API key is set. |
+| `/agent` fails | Check the API key and the installed executable at `CODEC_CLAUDE_BIN` (default `$HOME/.local/bin/claude`); restart after correcting its path. |
 | `/version` shows `nogit` | Built outside a git repository. Normal for a source tarball. |
 
 Enable detailed logging with `RUST_LOG=debug`.

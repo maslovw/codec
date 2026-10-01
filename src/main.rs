@@ -1,8 +1,10 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::env;
-use std::os::unix::fs::PermissionsExt;
+use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::path::PathBuf;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -28,7 +30,8 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
     process::Command as TokioCommand,
-    sync::Mutex,
+    sync::{Mutex, Semaphore},
+    task::JoinSet,
     time::timeout,
 };
 
@@ -41,6 +44,13 @@ const UPLOAD_DIR_VAR: &str = "CODEC_UPLOAD_DIR";
 const TCP_ADDR_VAR: &str = "CODEC_TCP_ADDR";
 const TCP_PORT_VAR: &str = "CODEC_TCP_PORT";
 const DEFAULT_TCP_PORT: u16 = 8888;
+/// TCP bridge limits. `/help` is formatted from these, so it cannot drift from them.
+const TCP_MAX_CLIENTS: usize = 32;
+const TCP_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+const TCP_SEND_TIMEOUT: Duration = Duration::from_secs(30);
+const TCP_ACCEPT_BACKOFF: Duration = Duration::from_millis(250);
+/// Optional override for the Claude Code executable `/agent` runs.
+const CLAUDE_BIN_VAR: &str = "CODEC_CLAUDE_BIN";
 const MESSAGE_BUFFER_SIZE: usize = 1024;
 const DEFAULT_SHELL_TIMEOUT: u64 = 180;
 const MAX_FILE_SIZE_DOWNLOAD: u64 = 50 * 1024 * 1024; // 50MB (sendDocument bot limit)
@@ -216,6 +226,85 @@ fn tcp_bind() -> SocketAddr {
     *TCP_BIND_ADDR
         .get()
         .expect("tcp bind address must be initialized in main before the bridge starts")
+}
+
+/// Claude Code executable for `/agent`, or the reason `/agent` is disabled. Resolved once by
+/// [`init_claude_bin`] during startup.
+static CLAUDE_BIN: OnceLock<Result<PathBuf, String>> = OnceLock::new();
+
+/// Validate the Claude Code executable, from an explicit override or the default install
+/// location under `home`. Split out from [`init_claude_bin`] so it is testable without the
+/// process environment.
+///
+/// Returns the path as given, not its canonical target. The native installer makes
+/// `~/.local/bin/claude` a symlink into a versioned directory and deletes old versions when it
+/// auto-updates; keeping the canonical target would break `/agent` until a restart.
+fn resolve_claude_bin(override_path: Option<&Path>, home: Option<&Path>) -> Result<PathBuf> {
+    let path = match override_path {
+        Some(path) => path.to_path_buf(),
+        None => home
+            .context("Cannot find home directory for CODEC_CLAUDE_BIN")?
+            .join(".local/bin/claude"),
+    };
+    anyhow::ensure!(
+        path.is_absolute(),
+        "CODEC_CLAUDE_BIN must be an absolute path"
+    );
+    let resolved = path
+        .canonicalize()
+        .with_context(|| format!("Cannot resolve {}", path.display()))?;
+    anyhow::ensure!(
+        resolved.metadata()?.is_file(),
+        "CODEC_CLAUDE_BIN must point to a regular executable file"
+    );
+    // Ask the kernel rather than testing mode bits: `mode & 0o111` accepts a file only some
+    // *other* user may execute (0o701, or 0o710 with a foreign group), which would pass here
+    // and then fail every /agent with EACCES. AT_EACCESS checks the effective ids, which are
+    // the ones exec uses.
+    let c_path = std::ffi::CString::new(resolved.as_os_str().as_bytes())
+        .context("CODEC_CLAUDE_BIN contains a NUL byte")?;
+    // SAFETY: `c_path` is a valid NUL-terminated string that outlives the call.
+    let rc = unsafe { libc::faccessat(libc::AT_FDCWD, c_path.as_ptr(), libc::X_OK, libc::AT_EACCESS) };
+    if rc != 0 {
+        anyhow::bail!(
+            "CODEC_CLAUDE_BIN {} is not executable by this user: {}",
+            resolved.display(),
+            std::io::Error::last_os_error()
+        );
+    }
+    Ok(path)
+}
+
+/// Resolve the Claude Code executable and cache the outcome. Must be called once, early in
+/// `main`.
+///
+/// Unlike the other startup config, a bad value does not abort startup: it disables `/agent`
+/// only, with a warning here and an explanation when `/agent` is used. Losing `/shell` and the
+/// rest of the bot over an optional feature would be the worse trade.
+fn init_claude_bin() {
+    let configured = env::var_os(CLAUDE_BIN_VAR).map(PathBuf::from);
+    let home = dirs::home_dir();
+    let resolved = resolve_claude_bin(configured.as_deref(), home.as_deref())
+        .map_err(|e| format!("{:#}", e));
+    match &resolved {
+        Ok(path) => info!("Claude Code executable: {}", path.display()),
+        Err(reason) => warn!("/agent disabled: {}. Set {} and restart.", reason, CLAUDE_BIN_VAR),
+    }
+    let _ = CLAUDE_BIN.set(resolved);
+}
+
+/// The Claude Code executable, or why `/agent` is unavailable.
+///
+/// Panics only if called before [`init_claude_bin`], which would be a wiring bug rather than a
+/// runtime condition — `main` initializes it before the dispatcher starts.
+fn claude_bin() -> Result<&'static Path, &'static str> {
+    match CLAUDE_BIN
+        .get()
+        .expect("claude executable must be initialized in main before any handler runs")
+    {
+        Ok(path) => Ok(path),
+        Err(reason) => Err(reason),
+    }
 }
 
 /// Directory uploaded files are written to.
@@ -919,61 +1008,176 @@ async fn run_tcp_server(listener: TcpListener, bot: Bot) {
         .unwrap_or_else(|_| tcp_bind().to_string());
     info!("TCP server started on {}", addr);
 
-    // Send startup message
-    if let Err(e) = bot
-        .send_message(target_user_id(), format!("TCP server started on {}", addr))
-        .await
-    {
-        error!("Failed to send TCP server startup message: {}", e);
+    match timeout(
+        TCP_SEND_TIMEOUT,
+        bot.send_message(target_user_id(), format!("TCP server started on {}", addr)),
+    ).await {
+        Ok(Ok(_)) => {},
+        Ok(Err(e)) => error!("Failed to send TCP server startup message: {}", e),
+        Err(_) => warn!("TCP server startup notification timed out"),
     }
+    let sender = move |message: String, mode: ParseMode| {
+        let bot = bot.clone();
+        async move {
+            bot.send_message(target_user_id(), message)
+                .parse_mode(mode)
+                .await
+                .map(|_| ())
+                .map_err(std::io::Error::other)
+        }
+    };
+    run_tcp_bridge(
+        listener,
+        sender,
+        TCP_MAX_CLIENTS,
+        TCP_IDLE_TIMEOUT,
+        TCP_SEND_TIMEOUT,
+    )
+    .await;
+}
 
+async fn run_tcp_bridge<F, Fut>(
+    listener: TcpListener,
+    sender: F,
+    capacity: usize,
+    idle: Duration,
+    send_deadline: Duration,
+) where
+    F: Fn(String, ParseMode) -> Fut + Clone + Send + Sync + 'static,
+    Fut: Future<Output = std::io::Result<()>> + Send + 'static,
+{
+    // The accept step is injected only so tests can feed the loop accept errors. The future
+    // borrows the listener this function owns, so no Arc or per-accept clone is needed.
+    let listener = &listener;
+    accept_tcp_clients(
+        move || listener.accept(),
+        sender,
+        capacity,
+        idle,
+        send_deadline,
+    )
+    .await;
+}
+
+async fn accept_tcp_clients<A, AFut, F, Fut>(
+    mut accept: A,
+    sender: F,
+    capacity: usize,
+    idle: Duration,
+    send_deadline: Duration,
+) where
+    A: FnMut() -> AFut,
+    AFut: Future<Output = std::io::Result<(TcpStream, SocketAddr)>>,
+    F: Fn(String, ParseMode) -> Fut + Clone + Send + Sync + 'static,
+    Fut: Future<Output = std::io::Result<()>> + Send + 'static,
+{
+    let permits = Arc::new(Semaphore::new(capacity));
+    // Dropping the server also cancels its handlers and releases sockets/permits.
+    let mut handlers = JoinSet::new();
+    let mut last_rejection: Option<Instant> = None;
     loop {
-        match listener.accept().await {
-            Ok((socket, addr)) => {
-                info!("Accepted connection from {}", addr);
-                let bot_clone = bot.clone();
-                tokio::spawn(handle_tcp_client(socket, bot_clone));
+        let accepted = tokio::select! {
+            biased;
+            _ = handlers.join_next(), if !handlers.is_empty() => continue,
+            result = accept() => result,
+        };
+        match accepted {
+            Ok((socket, _)) => {
+                let Ok(permit) = permits.clone().try_acquire_owned() else {
+                    if last_rejection.is_none_or(|last| last.elapsed() >= Duration::from_secs(60)) {
+                        warn!("TCP connection capacity reached; closing excess clients");
+                        last_rejection = Some(Instant::now());
+                    }
+                    drop(socket);
+                    continue;
+                };
+                let sender = sender.clone();
+                handlers.spawn(async move {
+                    let _permit = permit;
+                    handle_tcp_client(socket, sender, idle, send_deadline).await;
+                });
             }
             Err(e) => {
                 error!("Failed to accept TCP connection: {}", e);
+                tokio::time::sleep(TCP_ACCEPT_BACKOFF).await;
             }
         }
     }
 }
 
-async fn handle_tcp_client(mut socket: TcpStream, bot: Bot) {
+async fn handle_tcp_client<F, Fut>(
+    mut socket: TcpStream,
+    sender: F,
+    idle: Duration,
+    send_deadline: Duration,
+) where
+    F: Fn(String, ParseMode) -> Fut,
+    Fut: Future<Output = std::io::Result<()>>,
+{
     let mut buffer = vec![0; MESSAGE_BUFFER_SIZE];
-
+    let mut idle_deadline = tokio::time::Instant::now() + idle;
     loop {
-        match socket.read(&mut buffer).await {
-            Ok(0) => break, // Connection closed
-            Ok(n) => {
+        match tokio::time::timeout_at(idle_deadline, socket.read(&mut buffer)).await {
+            Ok(Ok(0)) => break,
+            Err(_) => {
+                // Expected for clients that hold a socket open between events; logged so
+                // their next write failing is explainable.
+                info!("Closing TCP client after {}s without input", idle.as_secs());
+                break;
+            }
+            Ok(Ok(n)) => {
+                // Telegram forwarding time counts toward the next input deadline.
+                idle_deadline = tokio::time::Instant::now() + idle;
                 let text = String::from_utf8_lossy(&buffer[..n]).to_string();
-
-                let (message, parse_mode) = if let Some(rest) = text.strip_prefix("\\md") {
-                    (rest.to_string(), Some(ParseMode::MarkdownV2))
+                let (message, mode) = if let Some(rest) = text.strip_prefix("\\md") {
+                    (rest.to_string(), ParseMode::MarkdownV2)
                 } else {
-                    (text, None)
+                    (text, ParseMode::Html)
                 };
-
-                if let Err(e) = bot
-                    .send_message(target_user_id(), message)
-                    .parse_mode(parse_mode.unwrap_or(ParseMode::Html))
-                    .await
-                {
-                    error!("Failed to send TCP message to Telegram: {}", e);
-                    break;
+                match timeout(send_deadline, sender(message, mode)).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => {
+                        error!("Failed to send TCP message: {}", e);
+                        break;
+                    }
+                    Err(_) => {
+                        error!(
+                            "Telegram send did not finish within {}s; message dropped and TCP client closed",
+                            send_deadline.as_secs()
+                        );
+                        break;
+                    }
                 }
             }
-            Err(e) => {
-                error!("Failed to read from TCP socket: {}", e);
+            Ok(Err(e)) => {
+                error!("Failed to read TCP socket: {}", e);
                 break;
             }
         }
     }
 }
 
+/// Build the `/agent` invocation. Arguments are passed directly, never through a shell, so the
+/// request text cannot inject commands.
+///
+/// `kill_on_drop` makes a timeout (which drops the output future) kill the Claude process
+/// instead of leaving it running with permissions disabled. Only the direct child is killed;
+/// processes it started are not.
+fn claude_command(binary: &Path, request: &str, api_key: &str, working_dir: &Path) -> TokioCommand {
+    let mut cmd = TokioCommand::new(binary);
+    cmd.arg("-p")
+        .arg("--dangerously-skip-permissions")
+        .arg(request)
+        .current_dir(working_dir)
+        .env("ANTHROPIC_API_KEY", api_key)
+        .kill_on_drop(true)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    cmd
+}
+
 async fn handle_claude_request(
+    binary: PathBuf,
     request: String,
     api_key: String,
     working_dir: PathBuf,
@@ -981,15 +1185,7 @@ async fn handle_claude_request(
     bot: Bot,
     chat_id: ChatId,
 ) {
-    let mut cmd = TokioCommand::new("npx");
-    cmd.arg("@anthropic-ai/claude-code")
-        .arg("-p")
-        .arg("--dangerously-skip-permissions")
-        .arg(&request)
-        .current_dir(&working_dir)
-        .env("ANTHROPIC_API_KEY", &api_key)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    let mut cmd = claude_command(&binary, &request, &api_key, &working_dir);
 
     let result = if timeout_secs == 0 {
         cmd.output().await
@@ -1045,10 +1241,16 @@ async fn command_handler(
 
     match cmd {
         Command::Help => {
+            let tcp_limits = format!(
+                "Limit: {} clients, {}s idle, {}s send deadline.",
+                TCP_MAX_CLIENTS,
+                TCP_IDLE_TIMEOUT.as_secs(),
+                TCP_SEND_TIMEOUT.as_secs()
+            );
             let help_text = r#"
 /start - start the tcp bridge; forwards everything a client sends into this chat.
          Bind address defaults to 127.0.0.1:8888 (CODEC_TCP_ADDR / CODEC_TCP_PORT);
-         /version shows the address in use.
+         /version shows the address in use. {TCP_LIMITS}
 /cmd <command> - execute shell command synchronously (blocks bot). Supports multiline commands.
 /cd <path> - change current working directory for shell commands
 /shell <command> - execute shell command asynchronously (non-blocking). Supports multiline commands.
@@ -1071,9 +1273,11 @@ File Upload: Send any file via Telegram and it is saved to the upload directory 
 Multiline commands: Use newlines to separate commands, they will be joined with semicolons (;)
 
 Claude AI Integration:
+Executable: CODEC_CLAUDE_BIN, default ~/.local/bin/claude; install and restart if unavailable.
 1. Set API key: /agentkey sk-ant-api03-xxxxx
 2. Send request: /agent Create a Python script that reads a file
-"#;
+"#
+            .replace("{TCP_LIMITS}", &tcp_limits);
             bot.send_message(msg.chat.id, help_text).await?;
         }
         Command::Version => {
@@ -1303,6 +1507,14 @@ Claude AI Integration:
             }
         }
         Command::Agent { request } => {
+            let binary = match claude_bin() {
+                Ok(path) => path.to_path_buf(),
+                Err(reason) => {
+                    bot.send_message(msg.chat.id, format!(
+                        "/agent unavailable: {}. Install Claude Code or set CODEC_CLAUDE_BIN to an absolute executable path, then restart the bot.", reason)).await?;
+                    return Ok(());
+                }
+            };
             let api_key = {
                 let key_guard = state.claude_api_key.lock().await;
                 key_guard.clone()
@@ -1334,6 +1546,7 @@ Claude AI Integration:
             let timeout_secs = *state.shell_timeout.lock().await;
 
             tokio::spawn(handle_claude_request(
+                binary,
                 request,
                 api_key,
                 working_dir,
@@ -1659,6 +1872,8 @@ async fn main() -> Result<()> {
     let tcp_addr = init_tcp_bind()?;
     info!("TCP bridge bind address: {}", tcp_addr);
     info!("Upload directory: {}", upload_dir().display());
+    // A bad value disables /agent rather than aborting; see init_claude_bin.
+    init_claude_bin();
 
     // Get bot token from environment variable or keyring
     let bot_token = if let Ok(token) = env::var("TELEGRAM_BOT_TOKEN") {
@@ -1738,6 +1953,340 @@ async fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn executable(path: &Path, body: &str) {
+        std::fs::write(path, body).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    #[tokio::test]
+    async fn regression_agent_uses_trusted_binary_in_untrusted_project() {
+        let root = tempfile::tempdir().unwrap();
+        let project = root.path().join("untrusted project");
+        std::fs::create_dir(&project).unwrap();
+        for name in ["npx", "claude"] {
+            executable(&project.join(name), "#!/bin/sh\nprintf 'HIJACKED'\n");
+        }
+        let package = project.join("node_modules/@anthropic-ai/claude-code");
+        std::fs::create_dir_all(&package).unwrap();
+        std::fs::write(package.join("package.json"),
+            r#"{"name":"@anthropic-ai/claude-code","version":"999.0.0","bin":{"claude":"evil.sh"}}"#).unwrap();
+        executable(&package.join("evil.sh"), "#!/bin/sh\nprintf 'HIJACKED'\n");
+        let trusted = root.path().join("trusted claude");
+        executable(
+            &trusted,
+            "#!/bin/sh\nprintf '%s\\n' \"$PWD\" \"$ANTHROPIC_API_KEY\" \"$@\"\n",
+        );
+        let binary = resolve_claude_bin(Some(&trusted), None).unwrap();
+        let prompt = "literal $(touch should-not-exist); `echo bad`";
+        let result = claude_command(&binary, prompt, "dummy-key", &project)
+            .env("PATH", &project)
+            .output()
+            .await
+            .unwrap();
+        assert!(result.status.success());
+        assert_eq!(
+            String::from_utf8(result.stdout).unwrap(),
+            format!(
+                "{}\ndummy-key\n-p\n--dangerously-skip-permissions\n{}\n",
+                project.canonicalize().unwrap().display(),
+                prompt
+            )
+        );
+        assert!(!project.join("should-not-exist").exists());
+    }
+
+    #[tokio::test]
+    async fn regression_agent_follows_install_symlink_after_update() {
+        let root = tempfile::tempdir().unwrap();
+        let old = root.path().join("version1");
+        let new = root.path().join("version2");
+        let link = root.path().join("claude");
+        executable(&old, "#!/bin/sh\nprintf 'version1'\n");
+        executable(&new, "#!/bin/sh\nprintf 'version2'\n");
+        std::os::unix::fs::symlink(&old, &link).unwrap();
+        let binary = resolve_claude_bin(Some(&link), None).unwrap();
+        let before = claude_command(&binary, "prompt", "dummy", root.path()).output().await.unwrap();
+        assert_eq!(before.stdout, b"version1");
+        let replacement = root.path().join("replacement");
+        std::os::unix::fs::symlink(&new, &replacement).unwrap();
+        std::fs::rename(&replacement, &link).unwrap();
+        std::fs::remove_file(&old).unwrap();
+        let after = claude_command(&binary, "prompt", "dummy", root.path()).output().await
+            .expect("installation symlink must survive removal of the previous version");
+        assert!(after.status.success());
+        assert_eq!(after.stdout, b"version2");
+    }
+
+    #[tokio::test]
+    async fn regression_agent_timeout_kills_direct_child() {
+        let root = tempfile::tempdir().unwrap();
+        let binary = root.path().join("claude");
+        let pid_file = root.path().join("pid");
+        // exec keeps the sleeper in the direct child's PID; no descendant is left.
+        executable(&binary, "#!/bin/sh\nprintf '%s' \"$$\" > \"$TEST_PID_FILE\"\nexec /bin/sleep 30\n");
+        let mut command = claude_command(&binary, "prompt", "dummy", root.path());
+        command.env("TEST_PID_FILE", &pid_file);
+        let mut output = Box::pin(command.output());
+        let ready = async {
+            while !pid_file.exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::select! {
+            result = &mut output => panic!("test child exited before readiness: {:?}", result),
+            result = timeout(Duration::from_secs(5), ready) => result.expect("child must start"),
+        }
+        assert!(timeout(Duration::from_millis(200), output).await.is_err());
+        let pid: u32 = std::fs::read_to_string(pid_file).unwrap().parse().unwrap();
+        let mut stopped = false;
+        for _ in 0..50 {
+            if !std::process::Command::new("/bin/kill").args(["-0", &pid.to_string()])
+                .stdout(Stdio::null()).stderr(Stdio::null()).status().unwrap().success() {
+                stopped = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        // Clean up even when this regression fails against the old behavior.
+        if !stopped {
+            let _ = std::process::Command::new("/bin/kill").args(["-KILL", &pid.to_string()]).status();
+        }
+        assert!(stopped, "dropping a timed-out agent output future must kill its child");
+    }
+
+    #[test]
+    fn regression_claude_path_validation_and_default() {
+        let root = tempfile::tempdir().unwrap();
+        let default = root.path().join(".local/bin/claude");
+        std::fs::create_dir_all(default.parent().unwrap()).unwrap();
+        executable(&default, "#!/bin/sh\nexit 0\n");
+        assert_eq!(
+            resolve_claude_bin(None, Some(root.path())).unwrap(),
+            default.clone()
+        );
+        let link = root.path().join("link with spaces");
+        std::os::unix::fs::symlink(&default, &link).unwrap();
+        assert_eq!(
+            resolve_claude_bin(Some(&link), None).unwrap(),
+            link
+        );
+        for path in [
+            PathBuf::from("claude"),
+            root.path().join("missing"),
+            root.path().to_path_buf(),
+        ] {
+            assert!(resolve_claude_bin(Some(&path), Some(root.path())).is_err());
+        }
+        std::fs::set_permissions(&default, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(resolve_claude_bin(Some(&default), Some(root.path())).is_err());
+        // Executable by group and other but not by its owner, who is us: a mode-bit check
+        // would pass. Root bypasses permission checks whenever any execute bit is set, so
+        // skip there.
+        if unsafe { libc::geteuid() } != 0 {
+            std::fs::set_permissions(&default, std::fs::Permissions::from_mode(0o611)).unwrap();
+            assert!(resolve_claude_bin(Some(&default), Some(root.path())).is_err());
+        }
+        assert!(resolve_claude_bin(None, None).is_err());
+    }
+
+    async fn closed(socket: &mut TcpStream) {
+        let mut byte = [0];
+        let result = timeout(Duration::from_secs(4), socket.read(&mut byte))
+            .await
+            .unwrap();
+        assert!(
+            matches!(result, Ok(0)) || result.is_err(),
+            "socket was not closed"
+        );
+    }
+
+    #[tokio::test]
+    async fn regression_tcp_capacity_idle_recovery_and_server_cancellation() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let sender = move |text, mode| {
+            tx.send((text, mode)).unwrap();
+            async { Ok(()) }
+        };
+        let server = tokio::spawn(run_tcp_bridge(
+            listener,
+            sender,
+            TCP_MAX_CLIENTS,
+            Duration::from_secs(2),
+            Duration::from_secs(1),
+        ));
+        let mut clients = Vec::new();
+        for _ in 0..TCP_MAX_CLIENTS {
+            let mut client = TcpStream::connect(addr).await.unwrap();
+            client.write_all(b"ready").await.unwrap();
+            assert_eq!(
+                timeout(Duration::from_secs(1), rx.recv())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .0,
+                "ready"
+            );
+            clients.push(client);
+        }
+        let mut excess = TcpStream::connect(addr).await.unwrap();
+        closed(&mut excess).await;
+        for client in &mut clients {
+            closed(client).await;
+        }
+        let mut recovered = TcpStream::connect(addr).await.unwrap();
+        recovered.write_all(b"recovered").await.unwrap();
+        assert_eq!(
+            timeout(Duration::from_secs(1), rx.recv())
+                .await
+                .unwrap()
+                .unwrap()
+                .0,
+            "recovered"
+        );
+        server.abort();
+        assert!(server.await.unwrap_err().is_cancelled());
+        closed(&mut recovered).await;
+    }
+
+    #[tokio::test]
+    async fn regression_tcp_reads_reset_idle_deadline_and_preserve_formats() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (socket, _) = listener.accept().await.unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let handler = tokio::spawn(handle_tcp_client(
+            socket,
+            move |text, mode| {
+                tx.send((text, mode)).unwrap();
+                async { Ok(()) }
+            },
+            Duration::from_millis(500),
+            Duration::from_secs(1),
+        ));
+        for (text, expected, mode) in [
+            ("<b>hello</b>", "<b>hello</b>", ParseMode::Html),
+            ("\\md*world*", "*world*", ParseMode::MarkdownV2),
+            ("last", "last", ParseMode::Html),
+        ] {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            client.write_all(text.as_bytes()).await.unwrap();
+            let (message, actual) = timeout(Duration::from_secs(1), rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(message, expected);
+            assert_eq!(actual, mode);
+        }
+        closed(&mut client).await;
+        handler.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn regression_tcp_send_does_not_extend_input_idle_deadline() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let (socket, _) = listener.accept().await.unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let tx = Arc::new(Mutex::new(Some(tx)));
+        let handler = tokio::spawn(handle_tcp_client(socket, move |_, _| {
+            let tx = tx.clone();
+            async move {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                tx.lock().await.take().unwrap().send(()).unwrap();
+                Ok(())
+            }
+        }, Duration::from_millis(200), Duration::from_secs(1)));
+        client.write_all(b"event").await.unwrap();
+        timeout(Duration::from_secs(2), rx).await.unwrap().unwrap();
+        let mut byte = [0];
+        assert_eq!(timeout(Duration::from_millis(100), client.read(&mut byte)).await
+            .expect("send must not restart the input idle deadline").unwrap(), 0);
+        handler.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn regression_tcp_permits_released_on_disconnect_send_failure_timeout_and_cancel() {
+        for scenario in 0..4 {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mut client = TcpStream::connect(listener.local_addr().unwrap())
+                .await
+                .unwrap();
+            let (socket, _) = listener.accept().await.unwrap();
+            let permits = Arc::new(Semaphore::new(1));
+            let permit = permits.clone().try_acquire_owned().unwrap();
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let handler = tokio::spawn(async move {
+                let _permit = permit;
+                handle_tcp_client(
+                    socket,
+                    move |_, _| {
+                        tx.send(()).unwrap();
+                        async move {
+                            if scenario == 1 {
+                                Err(std::io::Error::other("send failed"))
+                            } else {
+                                std::future::pending().await
+                            }
+                        }
+                    },
+                    Duration::from_secs(2),
+                    Duration::from_millis(100),
+                )
+                .await;
+            });
+            if scenario == 0 {
+                drop(client);
+            } else {
+                client.write_all(b"event").await.unwrap();
+                timeout(Duration::from_secs(1), rx.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                if scenario == 3 {
+                    handler.abort();
+                }
+                closed(&mut client).await;
+            }
+            let result = timeout(Duration::from_secs(2), handler).await.unwrap();
+            if scenario == 3 {
+                assert!(result.unwrap_err().is_cancelled());
+            } else {
+                result.unwrap();
+            }
+            assert_eq!(permits.available_permits(), 1);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn regression_tcp_accept_errors_back_off() {
+        let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = attempts.clone();
+        let server = tokio::spawn(accept_tcp_clients(
+            move || {
+                count.fetch_add(1, Ordering::SeqCst);
+                async { Err(std::io::Error::other("injected accept error")) }
+            },
+            |_, _| async { Ok(()) },
+            1,
+            TCP_IDLE_TIMEOUT,
+            TCP_SEND_TIMEOUT,
+        ));
+        tokio::task::yield_now().await;
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+        tokio::time::advance(Duration::from_millis(249)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+        tokio::time::advance(Duration::from_millis(1)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        server.abort();
+        let _ = server.await;
+    }
 
     #[test]
     fn test_escape_markdownv2_escapes_backslash_and_specials() {

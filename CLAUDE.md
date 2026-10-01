@@ -141,3 +141,22 @@ defense-in-depth).
 - Tests are inline in `src/main.rs`. Logic that needs testing is split into a pure function
   (`parse_target_user_id`, `preview`, `FlagTracker::record`) so it can be tested without the
   process environment, a network, or a clock.
+
+## Security enforcement for agent and TCP bridge
+
+`init_claude_bin` resolves `CODEC_CLAUDE_BIN` once at startup (default home +
+`.local/bin/claude`) into a `OnceLock`, read through `claude_bin()`. It follows the startup-config
+shape above with one deliberate difference: an invalid value disables `/agent` instead of aborting
+`main`. Only absolute paths to regular files the effective user can execute (checked with
+`faccessat(AT_EACCESS)`, not mode bits) are allowed. Validate the canonical symlink
+target, but retain and launch through the configured path so Claude auto-updates work.
+Invalid configuration disables `/agent`; there is no project-package or PATH fallback.
+Keep executable selection independent of `/cd` and preserve direct argument passing.
+`claude_command` uses `kill_on_drop(true)` so timeout/cancellation kills the direct child.
+This does not provide process-tree termination for descendants.
+
+Both TCP startup paths share the same bridge runner. Acquire one of 32 permits before
+spawning a handler; close excess sockets immediately. Reads and Telegram sends each have
+30-second deadlines. Accept errors back off 250 ms, and capacity warnings are rate limited.
+The runner owns handlers with `JoinSet`, so cancellation releases sockets and permits.
+Tests use ephemeral loopback sockets and injected senders without Telegram credentials.

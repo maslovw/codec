@@ -21,3 +21,9 @@ dirs = "5.0"
 aes-gcm = "0.10"
 base64 = "0.21"
 rand = "0.8"
+# faccessat(X_OK, AT_EACCESS) to validate CODEC_CLAUDE_BIN against the effective user.
+libc = "0.2"
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { version = "1.0", features = ["test-util"] }

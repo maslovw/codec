@@ -383,9 +383,11 @@ dependencies = [
  "futures",
  "hostname",
  "keyring",
+ "libc",
  "log",
  "rand",
  "teloxide",
+ "tempfile",
  "tokio",
 ]
 
