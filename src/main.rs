@@ -51,6 +51,8 @@ const TCP_SEND_TIMEOUT: Duration = Duration::from_secs(30);
 const TCP_ACCEPT_BACKOFF: Duration = Duration::from_millis(250);
 /// Optional override for the Claude Code executable `/agent` runs.
 const CLAUDE_BIN_VAR: &str = "CODEC_CLAUDE_BIN";
+/// Optional shell file sourced before every `/cmd`, `/shell`, and keyboard command.
+const SHELL_INIT_VAR: &str = "CODEC_SHELL_INIT";
 const MESSAGE_BUFFER_SIZE: usize = 1024;
 const DEFAULT_SHELL_TIMEOUT: u64 = 180;
 const MAX_FILE_SIZE_DOWNLOAD: u64 = 50 * 1024 * 1024; // 50MB (sendDocument bot limit)
@@ -305,6 +307,49 @@ fn claude_bin() -> Result<&'static Path, &'static str> {
         Ok(path) => Ok(path),
         Err(reason) => Err(reason),
     }
+}
+
+/// Shell file sourced before each command, resolved once by [`init_shell_init`].
+static SHELL_INIT: OnceLock<Option<PathBuf>> = OnceLock::new();
+
+/// Validate the `CODEC_SHELL_INIT` value. Unset or blank means no init file.
+///
+/// Only existence is checked here; the file's contents are read by the shell on every command,
+/// so edits take effect without a restart.
+fn parse_shell_init(raw: Option<&str>) -> Result<Option<PathBuf>, String> {
+    let Some(raw) = raw.map(str::trim).filter(|raw| !raw.is_empty()) else {
+        return Ok(None);
+    };
+    let path = PathBuf::from(raw);
+    if !path.is_absolute() {
+        return Err(format!(
+            "{}={:?} must be an absolute path (no ~ or variable expansion).",
+            SHELL_INIT_VAR, raw
+        ));
+    }
+    if !path.is_file() {
+        return Err(format!("{}={:?} is not a readable file.", SHELL_INIT_VAR, raw));
+    }
+    Ok(Some(path))
+}
+
+/// Resolve the shell init file and cache it. Must be called once, early in `main`.
+fn init_shell_init() -> Result<Option<PathBuf>> {
+    let raw = env::var(SHELL_INIT_VAR).ok();
+    let init = parse_shell_init(raw.as_deref()).map_err(|e| anyhow::anyhow!("{}", e))?;
+    let _ = SHELL_INIT.set(init.clone());
+    Ok(init)
+}
+
+/// The shell init file, if one is configured.
+///
+/// Panics only if called before [`init_shell_init`], which would be a wiring bug rather than a
+/// runtime condition — `main` initializes it before the dispatcher starts.
+fn shell_init() -> Option<&'static Path> {
+    SHELL_INIT
+        .get()
+        .expect("shell init must be initialized in main before any handler runs")
+        .as_deref()
 }
 
 /// Directory uploaded files are written to.
@@ -915,6 +960,38 @@ fn command_shell() -> (&'static str, &'static str) {
     }
 }
 
+/// Build the shell invocation for a `/cmd`-style command, sourcing `init` first if given.
+///
+/// The init path reaches the shell as an environment variable, never spliced into the script,
+/// so no character in it can be read as shell syntax. The login shell's own profile still runs
+/// first, so the init file can extend the PATH it sets up.
+///
+/// A missing or unreadable init file fails the command with exit 126 rather than running it in
+/// an environment the user did not expect; the message lands in the reported STDERR.
+fn shell_command(command: &str, working_dir: &Path, init: Option<&Path>) -> TokioCommand {
+    let (shell, shell_flag) = command_shell();
+    let mut cmd = TokioCommand::new(shell);
+    cmd.arg(shell_flag);
+    match init {
+        Some(init) if !cfg!(windows) => {
+            cmd.arg(format!(
+                "[ -r \"${var}\" ] || {{ echo \"codec: cannot read {var}=${var}\" >&2; exit 126; }}\n\
+                 . \"${var}\"\n{command}",
+                var = SHELL_INIT_VAR,
+                command = command
+            ))
+            .env(SHELL_INIT_VAR, init);
+        }
+        _ => {
+            cmd.arg(command);
+        }
+    }
+    cmd.current_dir(working_dir)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    cmd
+}
+
 async fn process_multiline_command(command: &str) -> String {
     // Convert literal "\n" sequences to real newlines, then join lines with the shell's
     // command separator (`&` on Windows cmd, `;` on POSIX shells).
@@ -934,19 +1011,13 @@ async fn process_multiline_command(command: &str) -> String {
 
 async fn execute_command_sync(
     command: &str,
-    working_dir: &PathBuf,
+    working_dir: &Path,
     timeout_secs: u64,
 ) -> Result<String> {
     // Process multiline commands
     let processed_command = process_multiline_command(command).await;
 
-    let (shell, shell_flag) = command_shell();
-    let mut cmd = TokioCommand::new(shell);
-    cmd.arg(shell_flag)
-        .arg(&processed_command)
-        .current_dir(working_dir)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    let mut cmd = shell_command(&processed_command, working_dir, shell_init());
 
     let output = if timeout_secs == 0 {
         cmd.output().await?
@@ -1872,6 +1943,9 @@ async fn main() -> Result<()> {
     let tcp_addr = init_tcp_bind()?;
     info!("TCP bridge bind address: {}", tcp_addr);
     info!("Upload directory: {}", upload_dir().display());
+    if let Some(init) = init_shell_init()? {
+        info!("Shell init file: {}", init.display());
+    }
     // A bad value disables /agent rather than aborting; see init_claude_bin.
     init_claude_bin();
 
@@ -2586,6 +2660,67 @@ mod tests {
             parse_selfdestruct("/selfdestruction   CONFIRM  ").trim(),
             SELFDESTRUCT_CONFIRMATION
         );
+    }
+
+    #[test]
+    fn test_parse_shell_init() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("init.zsh");
+        std::fs::write(&file, "").unwrap();
+        assert_eq!(parse_shell_init(None), Ok(None));
+        assert_eq!(parse_shell_init(Some("  ")), Ok(None));
+        assert_eq!(parse_shell_init(file.to_str()), Ok(Some(file.clone())));
+        for bad in [
+            "init.zsh".to_string(),
+            "~/init.zsh".to_string(),
+            root.path().join("missing").display().to_string(),
+            root.path().display().to_string(),
+        ] {
+            let err = parse_shell_init(Some(&bad)).unwrap_err();
+            assert!(err.contains(SHELL_INIT_VAR), "{}", err);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_shell_command_sources_init_before_command() {
+        let root = tempfile::tempdir().unwrap();
+        // Shell syntax in the path must stay inert: it travels as data, not as script.
+        let dir = root.path().join("init $(touch pwned) `touch pwned2`");
+        std::fs::create_dir(&dir).unwrap();
+        let init = dir.join("init.zsh");
+        std::fs::write(&init, "export CODEC_TEST_VAR=hello\nPATH=\"/codec/test/bin:$PATH\"\n")
+            .unwrap();
+        let output = shell_command(
+            r#"printf '%s %s' "$CODEC_TEST_VAR" "${PATH%%:*}""#,
+            root.path(),
+            Some(&init),
+        )
+        .output()
+        .await
+        .unwrap();
+        assert!(output.status.success(), "{:?}", output);
+        assert_eq!(String::from_utf8_lossy(&output.stdout), "hello /codec/test/bin");
+        assert!(!root.path().join("pwned").exists());
+        assert!(!root.path().join("pwned2").exists());
+
+        let without = shell_command(r#"printf '%s' "$CODEC_TEST_VAR""#, root.path(), None)
+            .output()
+            .await
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&without.stdout), "");
+    }
+
+    #[tokio::test]
+    async fn test_shell_command_fails_when_init_disappears() {
+        let root = tempfile::tempdir().unwrap();
+        let missing = root.path().join("gone.zsh");
+        let output = shell_command("touch ran", root.path(), Some(&missing))
+            .output()
+            .await
+            .unwrap();
+        assert_eq!(output.status.code(), Some(126));
+        assert!(String::from_utf8_lossy(&output.stderr).contains(SHELL_INIT_VAR));
+        assert!(!root.path().join("ran").exists());
     }
 
     #[tokio::test]

@@ -155,6 +155,11 @@ Keep executable selection independent of `/cd` and preserve direct argument pass
 `claude_command` uses `kill_on_drop(true)` so timeout/cancellation kills the direct child.
 This does not provide process-tree termination for descendants.
 
+`CODEC_SHELL_INIT` follows the standard startup-config shape (`parse_shell_init` /
+`init_shell_init` / `shell_init()`; an invalid value aborts startup). `shell_command` passes the
+path to zsh as an environment variable and sources it from there; never splice it into the
+script text. A file that vanishes after startup fails the command with exit 126.
+
 Both TCP startup paths share the same bridge runner. Acquire one of 32 permits before
 spawning a handler; close excess sockets immediately. Reads and Telegram sends each have
 30-second deadlines. Accept errors back off 250 ms, and capacity warnings are rate limited.

@@ -62,6 +62,7 @@ sourced into the environment as above, or the variables set some other way. `.en
 | `CODEC_UPLOAD_DIR` | no | Where uploaded files are written. Defaults to the platform local data directory. |
 | `CODEC_TCP_ADDR` | no | IP the TCP bridge binds to. Default `127.0.0.1`. |
 | `CODEC_TCP_PORT` | no | Port the TCP bridge binds to. Default `8888`. |
+| `CODEC_SHELL_INIT` | no | Absolute path to a shell file sourced before every `/cmd` and `/shell` (see [Shell environment](#shell-environment)). |
 | `CODEC_CLAUDE_BIN` | no | Absolute Claude executable path. Default `$HOME/.local/bin/claude`. Invalid values disable `/agent` only (see below). |
 | `RUST_LOG` | no | Log level. Use `info` to see access denials and startup detail. |
 
@@ -172,6 +173,25 @@ sequences are converted to real newlines first, so both of these work:
 echo "Current directory contents"
 pwd
 ```
+
+### Shell environment
+
+Commands run as `zsh -lc`, a non-interactive login shell. It reads `~/.zshenv` and
+`~/.zprofile` but **not** `~/.zshrc`, so PATH entries, variables, and aliases set only there are
+missing. Rather than load all of `.zshrc` (oh-my-zsh, prompts, and terminal integration on every
+command), point `CODEC_SHELL_INIT` at a file holding just what commands need:
+
+```zsh
+# ~/.config/codec/shell-init.zsh
+export PATH="$HOME/.local/bin:$HOME/go/bin:$PATH"
+export EDITOR=vim
+```
+
+It is ordinary zsh, sourced after the login profile, so it can extend the PATH that profile
+sets up. The bot checks at startup that the file exists; its contents are re-read on every
+command, so edits apply without a restart. If the file disappears later, commands fail with exit
+code 126 instead of running in an unexpected environment. `/agent` is not affected: it launches
+Claude Code directly, not through this shell.
 
 ### `/selfdestruction`
 
